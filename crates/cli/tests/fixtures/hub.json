@@ -1,0 +1,21 @@
+{
+  "version": 1,
+  "host": "vps-a",
+  "role": "hub",
+  "retention": { "eventDays": 400 },
+  "sources": [
+    {
+      "type": "pangolinWebhook",
+      "id": "pangolin",
+      "listen": "192.168.10.1:9872",
+      "tokenFile": "/run/secrets/oversight/pangolin-token",
+      "dbPath": "/var/lib/pangolin/config/db/db.sqlite"
+    },
+    {
+      "type": "pangolinClients",
+      "id": "pangolin-clients",
+      "dbPath": "/var/lib/pangolin/config/db/db.sqlite",
+      "intervalSecs": 60
+    }
+  ]
+}

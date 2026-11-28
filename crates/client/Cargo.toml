@@ -1,0 +1,9 @@
+[package]
+name = "oversight-client"
+description = "Client for the oversight query API, shared by the CLI and the apps"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+oversight-core.workspace = true

@@ -1,0 +1,9 @@
+[package]
+name = "oversight-agent"
+description = "The oversight agent daemon"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+oversight-core.workspace = true

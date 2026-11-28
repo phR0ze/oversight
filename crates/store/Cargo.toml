@@ -1,0 +1,9 @@
+[package]
+name = "oversight-store"
+description = "Event, metric and check storage for the oversight agent"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+oversight-core.workspace = true

@@ -1,0 +1,9 @@
+[package]
+name = "oversight-sources"
+description = "Event sources for the oversight agent"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+oversight-core.workspace = true

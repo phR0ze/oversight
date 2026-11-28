@@ -1,0 +1,6 @@
+{
+  "version": 1,
+  "host": "Not A Hostname",
+  "role": "edge",
+  "dataDir": "relative/path"
+}
