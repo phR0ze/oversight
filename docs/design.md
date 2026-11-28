@@ -1,0 +1,511 @@
+# Oversight design
+
+Oversight collects health and security events from a small fleet of self-hosted Linux machines,
+stores them, and serves them to a command line client and (later) a mobile and desktop app.
+
+Status: **design / planning**. Nothing described here is implemented yet.
+
+> All hostnames, domains and addresses in this document are placeholders (`example.com`,
+> `192.168.x.x`, `vps-a`, `vps-b`, `homelab`). Never commit real ones, see [Privacy](#privacy).
+
+## Contents
+- [Goals](#goals)
+- [Non-goals](#non-goals)
+- [Fleet model](#fleet-model)
+- [Failure domains](#failure-domains)
+- [Agent pipeline](#agent-pipeline)
+- [Event model](#event-model)
+- [Storage](#storage)
+- [Query API](#query-api)
+- [Command line client](#command-line-client)
+- [Alert delivery](#alert-delivery)
+- [Security](#security)
+- [Declarative configuration](#declarative-configuration)
+- [Platforms and distribution](#platforms-and-distribution)
+- [Crate layout](#crate-layout)
+- [Migration](#migration)
+- [v1 milestones](#v1-milestones)
+- [After v1](#after-v1)
+- [Interim alerting](#interim-alerting)
+- [Open questions](#open-questions)
+- [Privacy](#privacy)
+
+## Goals
+- Receive security and health events from every host in the fleet, wherever they come from:
+  webhooks, logs, command output, databases or internal probes.
+- Convert them all to one internal event format, persisted efficiently for graphing and drill-in.
+- Keep alerting working when any single machine, including one that serves the alerts, is down.
+- Make the whole system configurable declaratively through NixOS modules.
+- Give the same view of the data through a command line client and a Flutter app.
+- Depend on no third-party service in the alert path.
+
+## Non-goals
+- iOS. Targets are Linux and Android only.
+- General purpose metrics or log platform. Oversight keeps security and health events plus a small
+  set of host metrics, not every log line or request.
+- Consensus clustering. Two public hosts can't form a quorum, and append-only events don't need one.
+
+## Fleet model
+
+One binary with two roles.
+
+```
+          ┌───────── phone / CLI (mTLS to either hub) ─────────┐
+          ▼                                                    ▼
+   vps-a: agent [hub]  ◄──── peer watch + replication ────►  vps-b: agent [hub]
+          ▲                                                    ▲
+          └──────── outbound mTLS, sent to both hubs ──────────┘
+                                   │
+                          homelab: agent [edge]
+                          (store-and-forward queue)
+```
+
+| Role | Runs on | Responsibilities |
+|---|---|---|
+| **hub** | publicly reachable hosts (VPS) | collect its own events, store events from every host, serve clients, watch its peer and all edges, replicate with the other hub |
+| **edge** | hosts behind NAT (homelab, other fleet machines) | collect its own events, push them outbound to *both* hubs, queue locally while no hub is reachable |
+
+- **No central server.** Every agent serves its own data; hubs additionally serve the fleet's.
+- **Clients talk to hubs only.** Either hub answers for the whole fleet; the client fails over
+  between them.
+- **Hub-to-hub replication** is a pull of "events from origin X after cursor N", inserted
+  idempotently by event ID. Events are append-only with a single origin, so nothing conflicts. The
+  only mutable state (e.g. acknowledgements) uses last-writer-wins.
+
+### Who reports what
+1. **A host reports what it observes about itself.** Its events go to the hubs (edges) or into its
+   own store (hubs).
+2. **Absence is reported by observers.** "Host X silent" comes from the hubs, since a missing host
+   can't report its own disappearance.
+3. **Duplicates are removed by fingerprint.** Both hubs will raise the same absence event; a
+   deterministic fingerprint (host + condition + time window) lets clients collapse them.
+4. **Corroboration.** With three or more observers, an absence can be held at lower severity until
+   a second observer agrees, which reduces false alarms without any consensus protocol.
+
+## Failure domains
+
+The system must not depend on the thing it watches to report that thing's death. Three concerns are
+kept separate:
+
+| Concern | Purpose | Must survive |
+|---|---|---|
+| alert delivery | wake the user now | loss of either hub |
+| rich view | history, graphs, drill-in | loss of one hub (degraded is fine) |
+| dead-man's switch | notice when nothing is talking | loss of both hubs |
+
+| Failure | Outcome |
+|---|---|
+| one hub dies | clients fail over to the other hub, which reports the first one silent |
+| both hubs die | the client notices its connection is gone and raises a local alert |
+| client offline | the client checks its own connectivity first, so this isn't reported as hubs down |
+| edge fails during a total hub outage | **accepted gap**: delivered late, once a hub returns, from the edge's queue |
+
+Hubs should run with different providers or regions where possible. An optional external check-in
+(e.g. a free heartbeat service) can cover a simultaneous outage of both hubs.
+
+Clients reach hubs directly over mTLS, **not** through a reverse proxy or tunnel that is itself being
+monitored; otherwise a broken proxy would lock the user out of the tool used to diagnose it.
+
+## Agent pipeline
+
+```
+ Sources ──► Normalize ──► Enrich ──► Event bus ──┬─► Store (SQLite)
+ webhook       to the       names,                ├─► Check state (ok/warn/crit)
+ journal       internal     geo                   ├─► Replicate (edge → hubs, hub ↔ hub)
+ file tail     event                              └─► Live stream (clients)
+ command poll  format
+ D-Bus, SQLite
+ probes, exec
+```
+
+Each source implements a `Source` trait (`id()`, `run(ctx, tx)`) and keeps a **checkpoint**, so a
+restart resumes where it left off instead of re-reading or losing data. Nix declares which sources
+run and with which parameters.
+
+| Source | Mechanism | Example uses |
+|---|---|---|
+| webhook | an HTTP route per source, each with its own bearer token | Pangolin event streaming, generic NDJSON in the internal format |
+| journal | native `sd-journal` or `journalctl -o json -f --after-cursor`, cursor saved | sshd, firewall/geo-block drops, kernel messages |
+| D-Bus | subscription to systemd unit state changes | failed units, instantly instead of polling |
+| file tail | inode + offset saved, handles rotation | reverse proxy access and WAF logs |
+| command poll | run a declared command, parse JSON, diff against the last snapshot, emit changes | `cscli … -o json`, `podman ps --format json`, `smartctl -j` |
+| SQLite read | read-only queries against another application's database | Pangolin client online state |
+| probe | internal timers | CPU, memory, disk, load, peer heartbeats, public IP, certificate expiry |
+| exec plugin | a declared command printing NDJSON already in the internal format | custom collectors without recompiling the agent |
+
+Rules:
+- **Commands come only from configuration as absolute store paths**, never as shell strings. The
+  agent must not become a way to run arbitrary commands.
+- **Prefer an API over parsing CLI output** when one exists (e.g. the CrowdSec local API over
+  `cscli`).
+- **Persist before acknowledging.** A webhook request gets its 2xx only after its events are
+  committed, since senders like Pangolin don't replay history.
+- **Summarize high-volume input at ingest.** Not every proxied request is an event; denied or
+  suspicious ones are, everything else becomes counters.
+
+### Pangolin event streaming
+
+Behavior of Pangolin's event streaming (Enterprise Edition), as read from the upstream source at
+tag `1.26.0`. That code is under Pangolin's commercial license: it was read to understand the
+behavior only, and none of it is copied here.
+
+- **Several destinations, independent of each other.** Delivery positions are stored per
+  destination and log type, and failure state is kept per destination. Creating a destination has
+  no count limit. One destination being down doesn't hold up another.
+- **At-least-once delivery.** Pangolin polls its audit tables every 30 seconds and sends batches of
+  up to 250 rows. Its stored position only advances after a batch is accepted. A timeout (30 s),
+  network error or any non-2xx response counts as a failure, and the same batch is sent again
+  later.
+- **Back-off.** After consecutive failures it waits 1, 2, 5, 10, then 30 minutes between attempts.
+  So a receiver that is down for about 10 minutes gets its backlog roughly 18 minutes after the
+  first failure. The back-off state is kept in memory and resets when Pangolin restarts; the
+  delivery position survives restarts.
+- **Backlog discarded after 24 hours.** If a destination keeps failing for 24 hours, Pangolin skips
+  it to the newest row, drops everything in between, and logs a warning.
+- **New destinations start at the newest row.** History is never replayed.
+- **Each event carries its source row ID** (`data.id`), an auto-increment key per log table.
+
+Requirements this puts on the agent's Pangolin webhook source:
+- **Commit before acknowledging** (already a pipeline rule). A non-2xx response makes Pangolin
+  resend, so a failed commit should return an error, not 200.
+- **Answer well within 30 seconds**, or Pangolin treats the batch as failed and resends it.
+- **Remove duplicates.** At-least-once delivery means the same row can arrive twice, for example
+  after a lost response or a timeout. The event fingerprint is (host, log type, row ID), and
+  inserting an existing fingerprint is a no-op.
+- **Detect gaps.** Row IDs per log table are sequential, so a jump in IDs after an agent outage of
+  more than 24 hours means Pangolin dropped events. The agent raises a `pangolin.stream.gap` event
+  so the loss is visible.
+
+## Event model
+
+Three kinds of data, stored and queried differently:
+
+1. **Events**: discrete things that happened (a login, a ban, a unit failing, a backup finishing).
+2. **Metrics**: numeric samples over time (CPU, disk usage, request counts, active ban count).
+3. **Check state**: the current status of each check, derived from events and metrics.
+
+### Event envelope
+
+Field names borrow from the Elastic Common Schema (ECS) where it has a suitable vocabulary.
+
+| Field | Description |
+|---|---|
+| `id` | UUIDv7: time-ordered, globally unique, also the replication cursor |
+| `ts`, `recv` | when it happened, when the agent received it |
+| `host` | originating host |
+| `source` | e.g. `pangolin.webhook`, `journal.sshd`, `cscli.decisions` |
+| `category` | `auth`, `network`, `security`, `service`, `backup`, `system`, `config` |
+| `action` | e.g. `login`, `client.connect`, `ban`, `unit.failed`, `backup.completed` |
+| `outcome` | `success`, `failure`, `unknown` |
+| `severity` | `debug`, `info`, `notice`, `warn`, `crit` |
+| `actor` | `{type: user \| ip \| client \| apikey, id, name}` |
+| `target` | `{type: resource \| unit \| container \| backup, id, name}` |
+| `origin` | `{ip, country, asn}` |
+| `attrs` | fields specific to the kind of event (JSON) |
+| `raw_ref` | reference to the original payload, stored separately |
+| `fingerprint` | deduplication key |
+| `sig` | **reserved** for a future origin signature, see [Security](#security) |
+
+`core` defines typed structs for known kinds. Unknown kinds pass through generically, so an exec
+plugin or a newer agent never breaks an older hub or client.
+
+### Checks and manifest
+
+A check has `id`, `kind`, `status` (`ok`, `warn`, `crit`, `unknown`), `since`, `detail` and optional
+`metrics`, e.g. `backup.<service>`, `container.<name>`, `crowdsec.decisions`, `pangolin.access`,
+`disk./var/lib`, `smart.sda`.
+
+Each agent publishes a **manifest** of the checks it runs. Clients build each host's view from it,
+so a new kind of host needs no client changes.
+
+## Storage
+
+SQLite in WAL mode, one store per agent.
+
+- **Single writer task** that batches inserts (commit every ~250 ms or N events); readers run
+  concurrently.
+- **Narrow `events` table** indexed on `(ts)`, `(host, ts)` and `(category, action, ts)`. Frequently
+  filtered `attrs` fields (e.g. `origin.ip`, `actor.name`) become indexed generated columns.
+- **Raw payloads** in a separate zstd-compressed table.
+- **Rollup tables**: counts per minute and per hour by host, category, action, outcome and severity,
+  updated on insert. Graphs read rollups, never raw events.
+- **Metrics** in their own table with downsampling.
+- **One database file per month**, combined with `ATTACH`, so retention deletes a file instead of
+  running large `DELETE`s.
+- **FTS5** for free-text search in drill-in.
+
+### Retention defaults
+
+Overridable per host in Nix.
+
+| Tier | hub | edge |
+|---|---|---|
+| raw payloads | 14 days | 14 days |
+| events | 1 year | 90 days (hubs keep a copy) |
+| metrics, raw samples | 48 hours | 48 hours |
+| metrics, 5-minute averages | 30 days | 30 days |
+| metrics, hourly averages | 1 year | 1 year |
+
+Rejected alternatives: DuckDB (single writer, too heavy for a small VPS), fjall/redb (would need a
+custom query layer), VictoriaLogs/Loki/ClickHouse (extra services and memory, breaks the single
+binary).
+
+## Query API
+
+Defined once in `core`, served the same way by hubs (whole fleet) and edges (local only). JSON over
+HTTPS with mTLS, WebSocket for streams.
+
+| Endpoint | Purpose |
+|---|---|
+| `GET /events?range&host&category&action&severity&q&cursor` | paged, filtered list |
+| `GET /events/{id}` | full detail plus raw payload |
+| `GET /stats?group_by&bucket&range` | graph data, from the rollups |
+| `GET /metrics/{series}?range` | resolution picked automatically from the range |
+| `GET /checks` | current state of every check on every host |
+| `GET /manifest` | checks each host runs |
+| `WS /stream?<same filters>` | live tail |
+
+The config and wire schemas are versioned. Clients render unknown check kinds as a generic status
+row.
+
+All clients use the **`oversight-client`** Rust crate (connection, mTLS, failover, queries,
+stream). The CLI links it directly, the Flutter app through `flutter_rust_bridge` and the Android
+background service through UniFFI, so behavior and security-critical code exist exactly once.
+
+## Command line client
+
+One `oversight` binary runs both the agent and the client.
+
+```
+oversight agent --role hub|edge                       # the daemon, run by systemd
+oversight status                                      # fleet overview: hosts, checks, recent crits
+oversight events --since 24h --host vps-a --category auth --severity warn
+oversight events -f --category security               # live tail
+oversight show <event-id>                             # drill-in, including raw payload
+oversight stats --by action --bucket 1h --since 7d    # tables, sparklines on a terminal
+oversight checks [--failing]
+oversight pair                                        # create a client key / pairing code
+oversight config validate <file>                      # used by the Nix build
+```
+
+- **Target**: with no target, the CLI talks to the local agent over a Unix socket whose group
+  controls access. That still works with the network down. `--hub <name>` goes remote over mTLS
+  with a user key from `~/.config/oversight/client.toml`.
+- **Output**: human-readable tables by default, `--json` / NDJSON for scripting. Formatting is
+  separate from `oversight-client`, so a terminal dashboard can be added later on the same client.
+- **v1 is plain output.** A `tui` dashboard is deferred.
+
+## Alert delivery
+
+**Decision: clients hold their own connection to the hubs. No ntfy, UnifiedPush or Firebase.**
+
+- **Android**: a native Kotlin foreground service holds one mTLS stream to one hub at a time, failing
+  over to the other. It calls the Rust client through UniFFI and only shows notifications itself.
+  It needs a permanent, low-importance notification and an exemption from battery optimization.
+- **Linux desktop**: the app runs as a systemd user service holding the same stream and shows
+  notifications through the desktop's notification service. `oversight events -f` is the same in a
+  terminal.
+- **Battery**: one idle connection with a keepalive every ~4-5 minutes (adjustable), reconnect with
+  backoff and jitter, and only events above a severity threshold go out live. The rest sync when
+  the app is opened.
+- **Losing the connection is itself a signal**: a client that loses both hubs (while it is online
+  itself) raises a local alert.
+
+Considered and rejected:
+- **UnifiedPush via ntfy.sh**: keeps alerts flowing when both hubs are down and is simpler on
+  Android, but adds a third-party relay and a distributor app.
+- **Firebase Cloud Messaging**: most battery efficient, but requires Google.
+
+## Security
+
+### Transport
+- **mTLS on every connection**: client to hub, edge to hub, hub to hub. Both sides pin keys.
+
+### No message-level encryption
+Decided against encrypting events end to end. Hubs store normalized events readable, so graphs,
+filters and search work across the whole fleet. Reasoning: a hub that also runs the reverse proxy
+already terminates TLS for the services behind it, so a compromised hub already has far more than
+Oversight's event metadata. Encryption would protect the least sensitive data on that host while
+costing server-side queries and adding key management. Revisit if a hub ever runs somewhere less
+trusted than the reverse proxy itself.
+
+### Later hardening
+- **Origin signatures**: an edge signs its events with its host key, so clients can detect a
+  compromised hub forging or altering them. The envelope reserves `sig` now; this requires a
+  deterministic serialization.
+- **Raw payloads stay on their origin**: edges replicate normalized events only, and drill-in to a
+  raw payload is forwarded through the edge's existing outbound connection.
+
+### Identity and trust
+- **Edges** reuse their SSH host ed25519 key, passed to the agent through systemd `LoadCredential`.
+  No new secret is needed.
+- **Hubs** have their own identity key.
+- **Phones** generate their key on the device. It is stored encrypted under an Android Keystore
+  wrapping key. Only the public key leaves the device.
+- **CLI users** get a key from `oversight pair`, or from sops on Linux.
+- **Hubs authorize by a declared allowlist** of edge, peer and client public keys, like
+  `authorized_keys`. Each host's build stays self-contained, with no cross-host evaluation.
+
+## Declarative configuration
+
+Everything except device enrollment is configured through NixOS modules.
+
+- **Agents**: role, peers, hub addresses and keys, sources, thresholds, severities, live-delivery
+  thresholds and retention. Fleet-wide defaults, overridable per host.
+- **Checks generated from existing registrations**: modules that already register backups,
+  containers and image versions with an alerts module feed the same registrations into the agent's
+  config, so enabling a service adds its checks automatically.
+- **Build-time validation**: the generated config is checked against the JSON schema derived from
+  the Rust types, so a mismatch fails the build instead of the service.
+- **Clients**: everything the app displays (hosts, names, layout, rules, quiet hours) comes from the
+  hubs, which get it from Nix. The phone keeps only its key and the hubs' addresses and keys, loaded
+  from a pairing QR code. The Linux desktop app and CLI config can be written entirely by Nix.
+- **Runtime state Nix doesn't own**: enrolled-device sessions and user acknowledgements. Declared
+  items are rewritten on each start; runtime-created ones are kept.
+
+### Module split
+- **This repository** provides `packages` and a generic `nixosModules.default` (role, keys, peers,
+  a plain list of sources and checks) that anyone can use.
+- **A downstream NixOS configuration** adds a thin glue module mapping its own conventions (secret
+  handling, alert registrations, build-time arguments) onto it.
+
+## Platforms and distribution
+
+| | Linux | Android |
+|---|---|---|
+| agent | yes | no |
+| CLI | yes | no |
+| app | Flutter desktop, systemd user service | Flutter, Kotlin foreground service |
+| Rust targets | `x86_64-linux` | `aarch64-linux-android` (`armv7` optional) via `cargo-ndk` |
+| distribution | Nix package | reproducible APK from the flake, GitHub releases, installed with Obtainium |
+
+The APK signing keystore is kept out of the repository and backed up: losing it prevents updating
+existing installs.
+
+## Crate layout
+
+| Crate | Contents |
+|---|---|
+| `core` | event, metric and check types; query and wire types; config schema |
+| `store` | SQLite schema, rollups, retention, monthly files |
+| `sources` | one module per collector, each behind a feature flag |
+| `agent` | event bus, sinks, replication, API server |
+| `client` | API client shared by the CLI and the apps |
+| `cli` | the `oversight` binary (agent and client subcommands) |
+| `app/` | Flutter app (after v1) |
+
+Parsers get golden tests on recorded sample inputs. Samples **must be scrubbed** of real addresses,
+domains and names before they are committed.
+
+## Migration
+
+1. **First**: the Pangolin integration (event-streaming webhook receiver and client-connect polling)
+   moves into the agent.
+2. **Later**: existing host checks (failed units, containers, backups, image updates, public IP,
+   security digest) move from shell scripts into agent sources.
+3. **Last**: the existing ntfy-based notifications are removed once the app has proven reliable.
+   Until then they run in parallel, see [Interim alerting](#interim-alerting).
+
+## v1 milestones
+
+v1 is the hub and edge agents plus a Linux CLI that can query remote hubs. Each milestone leaves
+something working and deployable.
+
+### M0: Project setup
+- Cargo workspace (`core`, `store`, `sources`, `agent`, `client`, `cli`), flake dev shell, rustfmt,
+  clippy, tests.
+- `core`: event envelope (with reserved `sig`) and config types, JSON schema via `schemars`.
+- `oversight config validate`.
+- Policy for scrubbed test samples.
+
+**Done when** the workspace builds in the dev shell and `config validate` accepts and rejects sample
+configs correctly.
+
+### M1: One agent with Pangolin data and a local CLI
+- `Source` trait with checkpoints.
+- Pangolin webhook source: event parsing, persist before acknowledging, read-only name lookups in
+  Pangolin's database.
+- Pangolin client-connect source: read-only SQLite poll of client online state.
+- Store: WAL, batched single writer, narrow events table, compressed raw payloads.
+- Local CLI over a Unix socket: `events` with basic filters, `show <id>`.
+- Minimal Nix module to run the agent on a staging VM.
+
+**Done when** a login through Pangolin on the staging VM appears in `oversight events` and `show`
+displays its full detail.
+
+### M2: Query API, statistics and live stream
+- Rollup tables, cursor paging, full filters and full-text search.
+- `/stats`, `/checks`, `/manifest`, `WS /stream`.
+- CLI `status`, `stats`, `checks`, `events -f`, `--json` everywhere.
+- Retention: monthly files, defaults above, cleanup timer.
+
+**Done when** the CLI shows aggregated statistics for a week of Pangolin access and live-tails new
+events.
+
+### M3: Remote access over mTLS
+- rustls mTLS listener, hub identity key.
+- Client key allowlist declared in Nix, `oversight pair`.
+- `~/.config/oversight/client.toml`, writable by a Nix module.
+- `--hub <name>` on every command.
+
+**Done when** `oversight --hub <staging> events` works from a workstation and an unknown key is
+rejected.
+
+### M4: Hub to hub
+- Replication by origin cursor, idempotent inserts.
+- Peer heartbeat and "peer silent" events from the observer.
+- Fingerprint deduplication.
+- CLI fleet-wide queries from either hub, with failover.
+- Deploy to both hubs.
+
+**Done when** stopping one hub's agent produces a "silent" event on the other, and the CLI still
+shows the stopped hub's history through the other.
+
+### M5: Edge and metrics
+- Edge role: outbound mTLS to both hubs using the SSH host key, store-and-forward queue, edge key
+  allowlist on the hubs.
+- Metrics: `sysinfo` probe on every agent, metrics table, downsampling, `/metrics` and a CLI
+  command.
+- Absence detection for edges on both hubs.
+
+**Done when** the edge's metrics and heartbeat are visible from the CLI through either hub, cutting
+the edge's network produces a "silent" event, and its queued events arrive once it reconnects.
+
+## After v1
+- Android app (Kotlin foreground service + UniFFI) and Linux desktop app.
+- Alert delivery to devices.
+- Remaining sources: journal, D-Bus, `cscli`/CrowdSec API, file tail, backups, containers.
+- Origin signatures, raw-payload drill-in through the edge.
+- Terminal dashboard (`oversight tui`).
+- Cross-checking edge absence against the reverse-proxy tunnel's own connection status.
+
+## Interim alerting
+
+**Decision: the existing notifications keep running in parallel with Oversight for a period of
+time.** v1 has no device delivery, and even once the app exists, the old path stays until the new
+one has proven reliable. Oversight contains no ntfy code.
+
+- **Pangolin events reach both receivers** through two event streaming destinations, the existing
+  receiver and the agent's webhook source. Pangolin keeps delivery state per destination, so the
+  two are independent (see [Pangolin event streaming](#pangolin-event-streaming)).
+- **Existing host checks** are untouched until their own migration step.
+- **Cut-over** happens per source once the app has delivered reliably for a while, by removing the
+  old receiver or check from the NixOS configuration.
+
+## Open questions
+- **Parallel-run period**: how long, and what counts as "proven reliable" (e.g. no missed or late
+  alerts compared with the old path).
+- **Disk budget** for the retention defaults, once real event volumes are known.
+
+## Privacy
+
+This is a public repository. Never commit:
+- real IP addresses, domains, hostnames, usernames or email addresses
+- local filesystem paths from a developer's machine
+- unscrubbed log, webhook or command output samples
+- keys, tokens or any other secret
+
+Use placeholders instead: `example.com` and its subdomains, `192.168.x.x` / `10.x.x.x` or the
+documentation ranges (`192.0.2.0/24`, `198.51.100.0/24`, `203.0.113.0/24`), and generic hostnames
+like `vps-a`, `vps-b` and `homelab`. Real values belong in the deploying NixOS configuration's
+encrypted secrets and arguments, not here.
