@@ -136,6 +136,16 @@ pub struct PangolinWebhookSource {
     /// Pangolin's SQLite database, opened read-only to look up names for IDs
     #[serde(default)]
     pub db_path: Option<PathBuf>,
+
+    /// Raise a `stream.gap` event when Pangolin's row IDs skip ahead, i.e. when Pangolin dropped
+    /// events it couldn't deliver for 24 hours. Row IDs are shared by all of a Pangolin instance's
+    /// organizations, so turn this off if it hosts more than one.
+    #[serde(default = "default_true")]
+    pub detect_gaps: bool,
+}
+
+fn default_true() -> bool {
+    true
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]

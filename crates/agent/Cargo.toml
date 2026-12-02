@@ -7,3 +7,15 @@ license.workspace = true
 
 [dependencies]
 oversight-core.workspace = true
+oversight-sources.workspace = true
+oversight-store.workspace = true
+anyhow.workspace = true
+axum.workspace = true
+tokio.workspace = true
+tokio-util.workspace = true
+tracing.workspace = true
+
+[dev-dependencies]
+oversight-client.workspace = true
+serde_json.workspace = true
+tempfile.workspace = true

@@ -1,0 +1,64 @@
+[
+  {
+    "event": "access",
+    "timestamp": "2026-09-21T14:13:20.000Z",
+    "data": {
+      "id": 101, "timestamp": 1790000000, "orgId": "org-1",
+      "actorType": "user", "actor": "alice", "actorId": "u1x9k2p8q7",
+      "resourceId": 7, "siteResourceId": null,
+      "ip": "198.51.100.7", "location": "US", "type": "login", "action": 1,
+      "userAgent": "Mozilla/5.0 (X11; Linux x86_64)", "metadata": null
+    }
+  },
+  {
+    "event": "access",
+    "timestamp": "2026-09-21T14:13:30.000Z",
+    "data": {
+      "id": 102, "timestamp": 1790000010, "orgId": "org-1",
+      "actorType": null, "actor": null, "actorId": null,
+      "resourceId": 7, "siteResourceId": null,
+      "ip": "203.0.113.9", "location": "DE", "type": "pincode", "action": 0,
+      "userAgent": "curl/8.0", "metadata": null
+    }
+  },
+  {
+    "event": "connection",
+    "timestamp": "2026-09-21T14:15:00.000Z",
+    "data": {
+      "id": 55, "sessionId": "s-4f2a", "siteResourceId": 3, "orgId": "org-1", "siteId": 2,
+      "clientId": 11, "clientEndpoint": "203.0.113.20:51820", "userId": "u1x9k2p8q7",
+      "sourceAddr": "100.64.0.2:40001", "destAddr": "192.168.1.10:445", "protocol": "tcp",
+      "startedAt": 1790000100, "endedAt": null, "bytesTx": 0, "bytesRx": 0
+    }
+  },
+  {
+    "event": "action",
+    "timestamp": "2026-09-21T14:16:40.000Z",
+    "data": {
+      "id": 9, "timestamp": 1790000200, "orgId": "org-1",
+      "actorType": "user", "actor": "alice", "actorId": "u1x9k2p8q7",
+      "action": "createResource", "metadata": "{\"resourceId\":7}"
+    }
+  },
+  {
+    "event": "request",
+    "timestamp": "2026-09-21T14:18:20.000Z",
+    "data": {
+      "id": 2001, "timestamp": 1790000300, "orgId": "org-1", "action": 0, "reason": 201,
+      "actorType": null, "actor": null, "actorId": null, "resourceId": 7, "siteResourceId": null,
+      "ip": "192.0.2.44", "location": "NL", "userAgent": "scanner/1.0", "metadata": null,
+      "headers": null, "query": null, "originalRequestURL": "https://cloud.example.com/wp-login.php",
+      "scheme": "https", "host": "cloud.example.com", "path": "/wp-login.php", "method": "GET", "tls": 1
+    }
+  },
+  {
+    "event": "request",
+    "timestamp": "2026-09-21T14:18:21.000Z",
+    "data": {
+      "id": 2002, "timestamp": 1790000301, "orgId": "org-1", "action": 1, "reason": 100,
+      "actorType": "user", "actor": "alice", "actorId": "u1x9k2p8q7", "resourceId": 7,
+      "ip": "198.51.100.7", "location": "US", "scheme": "https", "host": "cloud.example.com",
+      "path": "/index.php", "method": "GET", "tls": 1
+    }
+  }
+]

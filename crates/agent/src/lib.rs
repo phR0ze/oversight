@@ -1,2 +1,104 @@
-//! The agent daemon: event bus, sinks, replication and the API server. See "Fleet model" and
-//! "Agent pipeline" in `docs/design.md`. Implemented from milestone M1.
+//! The agent daemon: runs the configured sources into the store and serves the query API. See
+//! "Fleet model" and "Agent pipeline" in `docs/design.md`.
+//!
+//! In M1 the API is only served on a local Unix socket, whose permissions decide who may query.
+
+use std::path::Path;
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+use anyhow::Context;
+use oversight_core::AgentConfig;
+use oversight_sources::{Source, SourceContext};
+use oversight_store::Store;
+use tokio::task::JoinSet;
+use tokio_util::sync::CancellationToken;
+
+mod api;
+
+/// Name of the event database inside the data directory
+pub const DB_FILE: &str = "events.db";
+
+/// Run the agent until `shutdown` is cancelled
+pub async fn run(config: AgentConfig, shutdown: CancellationToken) -> anyhow::Result<()> {
+    std::fs::create_dir_all(&config.data_dir)
+        .with_context(|| format!("creating data directory {}", config.data_dir.display()))?;
+    let store = Store::open(config.data_dir.join(DB_FILE))
+        .with_context(|| format!("opening store in {}", config.data_dir.display()))?;
+
+    // Build every source before starting any, so a bad one fails startup as a whole
+    let sources = config.sources.iter().map(oversight_sources::build).collect::<anyhow::Result<Vec<_>>>()?;
+
+    let listener = bind_socket(&config.socket)?;
+    tracing::info!(
+        host = %config.host,
+        role = ?config.role,
+        sources = sources.len(),
+        "agent started, API on {}",
+        config.socket.display()
+    );
+
+    let ctx = SourceContext { host: config.host.clone(), store: store.clone(), shutdown: shutdown.clone() };
+    let mut tasks = JoinSet::new();
+    for source in sources {
+        tasks.spawn(supervise(source, ctx.clone()));
+    }
+
+    let app = api::router(api::ApiState { host: config.host.clone(), store });
+    let served = axum::serve(listener, app).with_graceful_shutdown(shutdown.clone().cancelled_owned()).await;
+
+    // The API stopping for any reason stops the agent
+    shutdown.cancel();
+    while tasks.join_next().await.is_some() {}
+    let _ = std::fs::remove_file(&config.socket);
+    tracing::info!("agent stopped");
+    served.context("serving the API")
+}
+
+/// Run a source, restarting it after a growing delay whenever it fails, until shutdown
+async fn supervise(source: Arc<dyn Source>, ctx: SourceContext) {
+    const MIN: Duration = Duration::from_secs(1);
+    const MAX: Duration = Duration::from_secs(60);
+    let id = source.id().to_owned();
+    let mut delay = MIN;
+    loop {
+        let started = Instant::now();
+        let result = source.clone().run(ctx.clone()).await;
+        if ctx.shutdown.is_cancelled() {
+            return;
+        }
+        match result {
+            Ok(()) => tracing::warn!(source = %id, "stopped unexpectedly, restarting in {delay:?}"),
+            Err(e) => tracing::error!(source = %id, "failed, restarting in {delay:?}: {e:#}"),
+        }
+        // A source that ran for a while before failing starts over from the shortest delay
+        if started.elapsed() > MAX {
+            delay = MIN;
+        }
+        tokio::select! {
+            _ = ctx.shutdown.cancelled() => return,
+            _ = tokio::time::sleep(delay) => {}
+        }
+        delay = (delay * 2).min(MAX);
+    }
+}
+
+/// Bind the API socket, replacing a stale socket file but refusing to take over one that another
+/// agent is still serving. The socket is made group read/write, so the group of its directory
+/// (or the service's group) decides who may query.
+fn bind_socket(path: &Path) -> anyhow::Result<tokio::net::UnixListener> {
+    use std::os::unix::fs::PermissionsExt;
+
+    if let Some(dir) = path.parent() {
+        std::fs::create_dir_all(dir).with_context(|| format!("creating {}", dir.display()))?;
+    }
+    if path.exists() {
+        if std::os::unix::net::UnixStream::connect(path).is_ok() {
+            anyhow::bail!("another agent is already serving {}", path.display());
+        }
+        std::fs::remove_file(path).with_context(|| format!("removing stale socket {}", path.display()))?;
+    }
+    let listener = tokio::net::UnixListener::bind(path).with_context(|| format!("binding {}", path.display()))?;
+    std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o660))?;
+    Ok(listener)
+}

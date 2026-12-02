@@ -170,11 +170,36 @@ Requirements this puts on the agent's Pangolin webhook source:
   resend, so a failed commit should return an error, not 200.
 - **Answer well within 30 seconds**, or Pangolin treats the batch as failed and resends it.
 - **Remove duplicates.** At-least-once delivery means the same row can arrive twice, for example
-  after a lost response or a timeout. The event fingerprint is (host, log type, row ID), and
-  inserting an existing fingerprint is a no-op.
+  after a lost response or a timeout. The event fingerprint is
+  `<host>/<source id>/<org>/<log type>/<row id>`, and inserting an existing fingerprint is a no-op.
 - **Detect gaps.** Row IDs per log table are sequential, so a jump in IDs after an agent outage of
-  more than 24 hours means Pangolin dropped events. The agent raises a `pangolin.stream.gap` event
-  so the loss is visible.
+  more than 24 hours means Pangolin dropped events. The agent raises a `stream.gap` event (category
+  `system`, severity `warn`) so the loss is visible. Row IDs are shared by all of a Pangolin
+  instance's organizations, so with more than one organization the IDs a destination sees skip
+  legitimately; the source's `detectGaps` option turns this off for such hosts.
+- **Bind before the address exists.** The webhook usually listens on the container bridge's
+  gateway address, which only exists once podman creates the bridge. It binds with
+  `IP_FREEBIND`, so the agent never waits for the container stack.
+
+How the webhook source maps Pangolin's log types (implemented in
+`crates/sources/src/pangolin/webhook.rs`):
+
+| Log type | category | action | outcome | severity | actor / target |
+|---|---|---|---|---|---|
+| `access` | `auth` | `access` | success if allowed | `notice` allowed, `warn` denied | user or API key / resource |
+| `connection` | `network` | `connection` | success | `info` | client (user in attrs) / private resource |
+| `action` | `config` | `admin.<action>` | success | `notice` | user or API key |
+| `request`, denied | `security` | `request.denied` | failure | `info` | user if any / resource |
+| `request`, allowed | dropped: high volume and not security events; counted by M2's rollups |
+| anything else | `pangolin` | the log type | unknown | `info` | the whole row kept in `attrs.data` |
+
+Names (users, clients, resources) are looked up read-only in Pangolin's database, which is in WAL
+mode, so the agent needs write access to its directory for the `-shm` file. Without the database
+events carry IDs only.
+
+The client-connect source polls the `online` flag of Pangolin's `clients` table (Pangolin has no
+event for it) and emits `client.connect` (`notice`) and `client.disconnect` (`info`). The set of
+online clients is its checkpoint; the first run records it without emitting events.
 
 ## Event model
 
@@ -206,6 +231,9 @@ Field names borrow from the Elastic Common Schema (ECS) where it has a suitable 
 | `fingerprint` | deduplication key |
 | `sig` | **reserved** for a future origin signature, see [Security](#security) |
 
+In JSON, empty optional fields are left out, and `category` keeps values it doesn't know (e.g. from
+a newer agent) as plain strings. `source` is the config's source ID, e.g. `pangolin`.
+
 `core` defines typed structs for known kinds. Unknown kinds pass through generically, so an exec
 plugin or a newer agent never breaks an older hub or client.
 
@@ -220,13 +248,22 @@ so a new kind of host needs no client changes.
 
 ## Storage
 
-SQLite in WAL mode, one store per agent.
+SQLite in WAL mode, one store per agent (`events.db` in the data directory).
 
-- **Single writer task** that batches inserts (commit every ~250 ms or N events); readers run
-  concurrently.
-- **Narrow `events` table** indexed on `(ts)`, `(host, ts)` and `(category, action, ts)`. Frequently
-  filtered `attrs` fields (e.g. `origin.ip`, `actor.name`) become indexed generated columns.
-- **Raw payloads** in a separate zstd-compressed table.
+- **Single writer thread with group commit.** Each time it wakes, it takes every write request
+  queued at that moment (up to 256) and commits them in one transaction, then answers each. There
+  is no fixed delay: under load requests queue up and share commits, and a lone request commits
+  at once. `synchronous=FULL`, so an acknowledged webhook survives power loss, not just a crash.
+- **Atomic batches.** A write holds a raw payload, the events parsed from it and the source's new
+  checkpoint, committed together, so a source never records progress without its events.
+- **Readers** open their own read-only connections and never wait for the writer.
+- **Narrow `events` table** keyed by the event ID as text (UUIDv7 text sorts by time, and allows
+  lookup by prefix), indexed on `(ts)`, `(host, ts)` and `(category, action, ts)`, with a unique
+  `fingerprint`. The complete event is kept as JSON in a `data` column. Frequently filtered
+  `attrs` fields (e.g. `origin.ip`, `actor.name`) become indexed generated columns in M2.
+- **Raw payloads** in a separate zstd-compressed table, stored only when at least one of their
+  events is new, so redeliveries don't keep copies.
+- **Checkpoints** in their own table, one row per source.
 - **Rollup tables**: counts per minute and per hour by host, category, action, outcome and severity,
   updated on insert. Graphs read rollups, never raw events.
 - **Metrics** in their own table with downsampling.
@@ -252,18 +289,24 @@ binary).
 
 ## Query API
 
-Defined once in `core`, served the same way by hubs (whole fleet) and edges (local only). JSON over
-HTTPS with mTLS, WebSocket for streams.
+Defined once in `core` (`crates/core/src/api.rs`), served the same way by hubs (whole fleet) and
+edges (local only). JSON over HTTPS with mTLS, WebSocket for streams. Every path is under `/v1`.
+Errors are `{"error": "..."}` with a non-2xx status.
 
-| Endpoint | Purpose |
-|---|---|
-| `GET /events?range&host&category&action&severity&q&cursor` | paged, filtered list |
-| `GET /events/{id}` | full detail plus raw payload |
-| `GET /stats?group_by&bucket&range` | graph data, from the rollups |
-| `GET /metrics/{series}?range` | resolution picked automatically from the range |
-| `GET /checks` | current state of every check on every host |
-| `GET /manifest` | checks each host runs |
-| `WS /stream?<same filters>` | live tail |
+| Endpoint | Purpose | Since |
+|---|---|---|
+| `GET /v1/health` | host name and agent version | M1 |
+| `GET /v1/events?since&until&host&source&category&action&severity&limit` | filtered list, newest first, at most 1000 | M1 |
+| `GET /v1/events/{id}` | full detail plus raw payload; a unique ID prefix of at least 4 characters works (404 none, 409 several) | M1 |
+| `GET /v1/events?...&q&cursor` | full-text search and paging | M2 |
+| `GET /v1/stats?group_by&bucket&range` | graph data, from the rollups | M2 |
+| `GET /v1/metrics/{series}?range` | resolution picked automatically from the range | M5 |
+| `GET /v1/checks` | current state of every check on every host | M2 |
+| `GET /v1/manifest` | checks each host runs | M2 |
+| `WS /v1/stream?<same filters>` | live tail | M2 |
+
+In M1 the API is served only on the local Unix socket (mode 0660, so the socket's group decides
+who may query). Remote access over mTLS comes in M3.
 
 The config and wire schemas are versioned. Clients render unknown check kinds as a generic status
 row.
@@ -277,7 +320,7 @@ background service through UniFFI, so behavior and security-critical code exist 
 One `oversight` binary runs both the agent and the client.
 
 ```
-oversight agent --role hub|edge                       # the daemon, run by systemd
+oversight agent --config <file>                       # the daemon, run by systemd (role is in the config)
 oversight status                                      # fleet overview: hosts, checks, recent crits
 oversight events --since 24h --host vps-a --category auth --severity warn
 oversight events -f --category security               # live tail
@@ -365,7 +408,10 @@ Everything except device enrollment is configured through NixOS modules.
 
 ### Module split
 - **This repository** provides `packages` and a generic `nixosModules.default` (role, keys, peers,
-  a plain list of sources and checks) that anyone can use.
+  a plain list of sources and checks) that anyone can use. Since M1: `services.oversight` in
+  `nix/module.nix`, with `settings` as the agent's JSON config (validated with
+  `oversight config validate` at build time), a sandboxed root service, a socket group for the
+  CLI, and `readWritePaths` for other applications' WAL databases.
 - **A downstream NixOS configuration** adds a thin glue module mapping its own conventions (secret
   handling, alert registrations, build-time arguments) onto it.
 
@@ -412,6 +458,8 @@ v1 is the hub and edge agents plus a Linux CLI that can query remote hubs. Each 
 something working and deployable.
 
 ### M0: Project setup
+**Status: done** (v0.1.0).
+
 - Cargo workspace (`core`, `store`, `sources`, `agent`, `client`, `cli`), flake dev shell, rustfmt,
   clippy, tests.
 - `core`: event envelope (with reserved `sig`) and config types, JSON schema via `schemars`.
@@ -422,6 +470,9 @@ something working and deployable.
 configs correctly.
 
 ### M1: One agent with Pangolin data and a local CLI
+**Status: built** (v0.2.0), tested locally against a synthetic Pangolin batch. Done once verified
+on a staging VM with real Pangolin deliveries.
+
 - `Source` trait with checkpoints.
 - Pangolin webhook source: event parsing, persist before acknowledging, read-only name lookups in
   Pangolin's database.

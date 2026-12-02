@@ -14,8 +14,47 @@
   };
   outputs = { self, nixpkgs, flake-utils, ... }: flake-utils.lib.eachSystem [ "x86_64-linux" "aarch64-linux" ] (system: let
     pkgs = import nixpkgs { inherit system; };
+    lib = pkgs.lib;
+
+    # Only what the Rust build needs, so docs or Nix edits don't rebuild the package
+    src = lib.fileset.toSource {
+      root = ./.;
+      fileset = lib.fileset.unions [ ./Cargo.toml ./Cargo.lock ./crates ];
+    };
   in
   {
+    # `nix build`: the oversight binary, with the workspace tests run as part of the build
+    packages.default = pkgs.callPackage ./nix/package.nix { inherit src; };
+
+    # `nix flake check`: the package builds and the module produces a config the agent accepts
+    checks = {
+      package = self.packages.${system}.default;
+      module-config = (nixpkgs.lib.nixosSystem {
+        inherit system;
+        modules = [
+          self.nixosModules.default
+          {
+            boot.isContainer = true;
+            system.stateVersion = "25.11";
+            networking.hostName = "vps-a";
+            services.oversight = {
+              enable = true;
+              settings = {
+                role = "hub";
+                sources = [
+                  { type = "pangolinWebhook"; id = "pangolin"; listen = "192.168.10.1:9872";
+                    tokenFile = "/run/secrets/oversight/pangolin-token";
+                    dbPath = "/var/lib/pangolin/config/db/db.sqlite"; }
+                  { type = "pangolinClients"; id = "pangolin-clients";
+                    dbPath = "/var/lib/pangolin/config/db/db.sqlite"; }
+                ];
+              };
+            };
+          }
+        ];
+      }).config.services.oversight.configFile;
+    };
+
     devShells.default = pkgs.mkShell {
 
       nativeBuildInputs = with pkgs; [
@@ -36,6 +75,10 @@
 
         # Native build requirements
         pkg-config                        # System dependency path resolution
+
+        # Local testing
+        curl                              # `just send`: post sample webhooks to a local agent
+        sqlite                            # Inspect the agent's database
       ];
 
       # Set the rust source path for rust-analyzer to be happy
@@ -46,5 +89,8 @@
         echo -e "oversight dev shell:\n - $(rustc --version)"
       '';
     };
-  });
+  }) // {
+    # `services.oversight`, see nix/module.nix
+    nixosModules.default = import ./nix/module.nix { inherit self; };
+  };
 }

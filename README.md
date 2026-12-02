@@ -9,7 +9,36 @@ with each other and serve the whole fleet; hosts behind NAT run as **edges** tha
 to both hubs. Clients connect to the hubs directly over mTLS, with no third-party relay.
 
 **Status:** early development. See [docs/design.md](docs/design.md) for the design and the v1
-milestones.
+milestones. Today the agent receives Pangolin's event streaming webhook and polls Pangolin's client
+connections, stores the events, and the CLI queries them on the same host.
+
+## Try it locally
+
+Everything runs inside the flake's dev shell; `just` enters it when needed.
+
+```bash
+just run                    # terminal 1: a local agent with a Pangolin webhook on 127.0.0.1:9872
+just send                   # terminal 2: post a synthetic Pangolin batch (send it twice: no duplicates)
+just cli events             # list events, newest first
+just cli events --severity warn --since 24h
+just cli events --json      # one JSON event per line
+just cli show <id>          # one event in full, with the payload it came from
+just clean-dev              # delete the local agent's data
+```
+
+`just send <file>` posts any other batch. `just check` runs the format check, lints and tests.
+
+## Deploy with NixOS
+
+The flake provides `packages.default` (the `oversight` binary) and `nixosModules.default`
+(`services.oversight`). See the comment at the top of [nix/module.nix](nix/module.nix) for an
+example. The module validates the generated config at build time. On the host, members of the
+`oversight` group can run `oversight events` and `oversight show <id>` directly.
+
+For Pangolin, add an **HTTP Webhook** destination under *Logs & Analytics → Event Streaming*
+pointing at the agent's `listen` address, with **Bearer token** authentication using the token from
+the source's `tokenFile` and the **JSON array** payload format. Pangolin streams only rows recorded
+after the destination is created.
 
 ## License
 

@@ -2,6 +2,7 @@
 //!
 //! See `docs/design.md` for the design these types implement.
 
+pub mod api;
 pub mod config;
 pub mod event;
 
