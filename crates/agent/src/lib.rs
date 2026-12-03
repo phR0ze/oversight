@@ -1,7 +1,8 @@
 //! The agent daemon: runs the configured sources into the store and serves the query API. See
 //! "Fleet model" and "Agent pipeline" in `docs/design.md`.
 //!
-//! In M1 the API is only served on a local Unix socket, whose permissions decide who may query.
+//! The API is only served on a local Unix socket, whose permissions decide who may query. Besides
+//! the sources and the API, the agent runs the retention job and keeps the sources' check state.
 
 use std::path::Path;
 use std::sync::Arc;
@@ -9,12 +10,18 @@ use std::time::{Duration, Instant};
 
 use anyhow::Context;
 use oversight_core::AgentConfig;
+use oversight_core::api::CheckStatus;
 use oversight_sources::{Source, SourceContext};
 use oversight_store::Store;
 use tokio::task::JoinSet;
 use tokio_util::sync::CancellationToken;
 
 mod api;
+mod checks;
+mod retention;
+
+/// How long a source has to run before its check turns `ok`
+const HEALTHY_AFTER: Duration = Duration::from_secs(2);
 
 /// Name of the event database inside the data directory
 pub const DB_FILE: &str = "events.db";
@@ -38,13 +45,21 @@ pub async fn run(config: AgentConfig, shutdown: CancellationToken) -> anyhow::Re
         config.socket.display()
     );
 
+    let checks = checks::Checks::new(&config);
     let ctx = SourceContext { host: config.host.clone(), store: store.clone(), shutdown: shutdown.clone() };
     let mut tasks = JoinSet::new();
     for source in sources {
-        tasks.spawn(supervise(source, ctx.clone()));
+        tasks.spawn(supervise(source, ctx.clone(), checks.clone()));
     }
+    tasks.spawn(retention::run(store.clone(), config.retention.effective(config.role), shutdown.clone()));
 
-    let app = api::router(api::ApiState { host: config.host.clone(), store });
+    let app = api::router(api::ApiState {
+        host: config.host.clone(),
+        store,
+        checks,
+        manifest: checks::manifest(&config),
+        shutdown: shutdown.clone(),
+    });
     let served = axum::serve(listener, app).with_graceful_shutdown(shutdown.clone().cancelled_owned()).await;
 
     // The API stopping for any reason stops the agent
@@ -55,21 +70,36 @@ pub async fn run(config: AgentConfig, shutdown: CancellationToken) -> anyhow::Re
     served.context("serving the API")
 }
 
-/// Run a source, restarting it after a growing delay whenever it fails, until shutdown
-async fn supervise(source: Arc<dyn Source>, ctx: SourceContext) {
+/// Run a source, restarting it after a growing delay whenever it fails, until shutdown. Its check
+/// turns `ok` once it has run for [`HEALTHY_AFTER`] and `crit` when it fails.
+async fn supervise(source: Arc<dyn Source>, ctx: SourceContext, checks: checks::Checks) {
     const MIN: Duration = Duration::from_secs(1);
     const MAX: Duration = Duration::from_secs(60);
     let id = source.id().to_owned();
     let mut delay = MIN;
     loop {
         let started = Instant::now();
-        let result = source.clone().run(ctx.clone()).await;
+        let run = source.clone().run(ctx.clone());
+        tokio::pin!(run);
+        let result = tokio::select! {
+            result = &mut run => result,
+            _ = tokio::time::sleep(HEALTHY_AFTER) => {
+                checks.set_source(&id, CheckStatus::Ok, "running");
+                run.await
+            }
+        };
         if ctx.shutdown.is_cancelled() {
             return;
         }
         match result {
-            Ok(()) => tracing::warn!(source = %id, "stopped unexpectedly, restarting in {delay:?}"),
-            Err(e) => tracing::error!(source = %id, "failed, restarting in {delay:?}: {e:#}"),
+            Ok(()) => {
+                tracing::warn!(source = %id, "stopped unexpectedly, restarting in {delay:?}");
+                checks.set_source(&id, CheckStatus::Crit, "stopped unexpectedly, restarting");
+            }
+            Err(e) => {
+                tracing::error!(source = %id, "failed, restarting in {delay:?}: {e:#}");
+                checks.set_source(&id, CheckStatus::Crit, format!("failing, restarting: {e:#}"));
+            }
         }
         // A source that ran for a while before failing starts over from the shortest delay
         if started.elapsed() > MAX {

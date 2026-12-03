@@ -15,7 +15,7 @@ use uuid::Uuid;
 /// One discrete thing that happened on a host: a login, a ban, a unit failing, a backup finishing.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
 pub struct Event {
-    /// UUIDv7: time-ordered and globally unique, also the replication cursor
+    /// UUIDv7: time-ordered and globally unique. Not a cursor: a store's commit order is its `seq`.
     pub id: Uuid,
 
     /// When it happened, as reported by the source
@@ -27,7 +27,7 @@ pub struct Event {
     /// Originating host
     pub host: String,
 
-    /// Source that produced it, e.g. `pangolin.webhook` or `journal.sshd`
+    /// ID of the source that produced it, from the config, e.g. `pangolin`
     pub source: String,
 
     pub category: Category,

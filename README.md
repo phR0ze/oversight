@@ -10,7 +10,8 @@ to both hubs. Clients connect to the hubs directly over mTLS, with no third-part
 
 **Status:** early development. See [docs/design.md](docs/design.md) for the design and the v1
 milestones. Today the agent receives Pangolin's event streaming webhook and polls Pangolin's client
-connections, stores the events, and the CLI queries them on the same host.
+connections, stores the events with per-minute and per-hour counts, and the CLI on the same host
+lists, searches, graphs and live-tails them.
 
 ## Try it locally
 
@@ -21,8 +22,13 @@ just run                    # terminal 1: a local agent with a Pangolin webhook 
 just send                   # terminal 2: post a synthetic Pangolin batch (send it twice: no duplicates)
 just cli events             # list events, newest first
 just cli events --severity warn --since 24h
+just cli events -q wp-login # full-text search (parts of IPs, paths and names work)
 just cli events --json      # one JSON event per line
+just cli events -f          # follow new events as they arrive (try `just send` meanwhile)
 just cli show <id>          # one event in full, with the payload it came from
+just cli stats --by action --since 90d --bucket 1d   # counts over time, with sparklines
+just cli checks             # whether each source is running
+just cli status             # overview
 just clean-dev              # delete the local agent's data
 ```
 
@@ -33,7 +39,7 @@ just clean-dev              # delete the local agent's data
 The flake provides `packages.default` (the `oversight` binary) and `nixosModules.default`
 (`services.oversight`). See the comment at the top of [nix/module.nix](nix/module.nix) for an
 example. The module validates the generated config at build time. On the host, members of the
-`oversight` group can run `oversight events` and `oversight show <id>` directly.
+`oversight` group can run `oversight status`, `events`, `show <id>`, `stats` and `checks` directly.
 
 For Pangolin, add an **HTTP Webhook** destination under *Logs & Analytics → Event Streaming*
 pointing at the agent's `listen` address, with **Bearer token** authentication using the token from

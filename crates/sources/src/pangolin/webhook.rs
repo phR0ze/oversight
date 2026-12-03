@@ -5,10 +5,13 @@
 //!   failed commit answers 503 so Pangolin sends the batch again.
 //! - **At-least-once.** Each row's fingerprint is (host, source, org, log type, row ID), so a
 //!   redelivered row is skipped.
+//! - **Positions.** The last row ID seen per organization and log table is the source's
+//!   checkpoint, committed with each batch.
 //! - **Gap detection.** Pangolin drops a destination's backlog after 24 hours of failures. Row IDs
 //!   per log table are sequential, so a jump between batches is reported as a `stream.gap` event.
-//! - **Allowed HTTP requests are dropped.** They're high volume and not security events; denied
-//!   ones are kept. Counting them is a job for M2's rollups.
+//! - **Allowed HTTP requests are counted, not stored.** They're high volume and not security
+//!   events, so they only go into the rollups (as `network` / `request.allowed`); denied ones are
+//!   events. Only rows past the stored position are counted, so a redelivery isn't counted twice.
 
 use std::collections::BTreeMap;
 use std::net::{IpAddr, SocketAddr};
@@ -23,7 +26,7 @@ use axum::routing::post;
 use chrono::{DateTime, Utc};
 use oversight_core::config::PangolinWebhookSource;
 use oversight_core::event::{Category, Entity, Event, Origin, Outcome, RawRef, Severity};
-use oversight_store::{NewRaw, WriteBatch};
+use oversight_store::{Count, NewRaw, WriteBatch};
 use serde::Deserialize;
 use serde_json::{Map, Value, json};
 use tokio::sync::Mutex;
@@ -58,16 +61,16 @@ impl Source for PangolinWebhook {
 
     fn run(self: Arc<Self>, ctx: SourceContext) -> BoxFuture<anyhow::Result<()>> {
         Box::pin(async move {
-            let gaps = match ctx.store.checkpoint(&self.config.id).await? {
+            let positions = match ctx.store.checkpoint(&self.config.id).await? {
                 Some(text) => serde_json::from_str(&text).unwrap_or_else(|e| {
                     tracing::warn!(source = %self.config.id, "ignoring unreadable checkpoint: {e}");
-                    GapState::new()
+                    Positions::new()
                 }),
-                None => GapState::new(),
+                None => Positions::new(),
             };
             let listener = bind(self.config.listen)?;
             tracing::info!(source = %self.config.id, "listening on {}", self.config.listen);
-            let shared = Arc::new(Shared { webhook: self.clone(), ctx: ctx.clone(), gaps: Mutex::new(gaps) });
+            let shared = Arc::new(Shared { webhook: self.clone(), ctx: ctx.clone(), positions: Mutex::new(positions) });
             axum::serve(listener, router(shared)).with_graceful_shutdown(ctx.shutdown.cancelled_owned()).await?;
             Ok(())
         })
@@ -90,14 +93,15 @@ fn bind(addr: SocketAddr) -> anyhow::Result<tokio::net::TcpListener> {
     Ok(tokio::net::TcpListener::from_std(socket.into())?)
 }
 
-/// Last row ID seen per `"<org>/<log type>"`, stored as the source's checkpoint
-type GapState = BTreeMap<String, i64>;
+/// Last row ID seen per `"<org>/<log type>"`, stored as the source's checkpoint. Always kept, even
+/// with gap detection off, since counting allowed requests relies on it.
+type Positions = BTreeMap<String, i64>;
 
 struct Shared {
     webhook: Arc<PangolinWebhook>,
     ctx: SourceContext,
     /// Held for a whole request, so batches are processed one at a time in arrival order
-    gaps: Mutex<GapState>,
+    positions: Mutex<Positions>,
 }
 
 fn router(shared: Arc<Shared>) -> Router {
@@ -124,20 +128,20 @@ async fn receive(State(shared): State<Arc<Shared>>, headers: HeaderMap, body: By
         headers.get(header::CONTENT_TYPE).and_then(|v| v.to_str().ok()).unwrap_or("application/json").to_owned();
 
     let received = items.len();
-    let mut gaps = shared.gaps.lock().await;
+    let mut positions = shared.positions.lock().await;
     let raw = NewRaw::new(&source, content_type, body.to_vec());
     let host = shared.ctx.host.clone();
     let db_path = shared.webhook.config.db_path.clone();
     let (raw_id, recv) = (raw.id, raw.recv);
 
-    let mut next_gaps = gaps.clone();
-    let gap_events = if shared.webhook.config.detect_gaps {
-        track_gaps(&host, &source, &items, &mut next_gaps, recv)
-    } else {
-        Vec::new()
-    };
-    let checkpoint = (next_gaps != *gaps)
-        .then(|| (source.clone(), serde_json::to_string(&next_gaps).expect("gap state serializes")));
+    let counts = allowed_requests(&host, &source, &items, &positions, recv);
+    let mut next_positions = positions.clone();
+    let mut gap_events = track_rows(&host, &source, &items, &mut next_positions, recv);
+    if !shared.webhook.config.detect_gaps {
+        gap_events.clear();
+    }
+    let checkpoint = (next_positions != *positions)
+        .then(|| (source.clone(), serde_json::to_string(&next_positions).expect("positions serialize")));
 
     let mapped = tokio::task::spawn_blocking({
         let source = source.clone();
@@ -162,16 +166,17 @@ async fn receive(State(shared): State<Arc<Shared>>, headers: HeaderMap, body: By
             return (StatusCode::INTERNAL_SERVER_ERROR, "internal error\n");
         }
     };
-    let skipped = received - events.len();
+    let allowed = received - events.len();
+    let counted = counts.len();
     let gap_count = gap_events.len();
     events.extend(gap_events);
 
-    match shared.ctx.store.write(WriteBatch { raw: Some(raw), events, checkpoint }).await {
+    match shared.ctx.store.write(WriteBatch { raw: Some(raw), events, counts, checkpoint }).await {
         Ok(result) => {
-            *gaps = next_gaps;
+            *positions = next_positions;
             tracing::info!(
                 %source,
-                "received {received} item(s): {} new event(s), {} already stored, {skipped} allowed request(s) not kept{}",
+                "received {received} item(s): {} new event(s), {} already stored, {allowed} allowed request(s) ({counted} new, counted only){}",
                 result.inserted,
                 result.duplicates,
                 if gap_count > 0 { format!(" ({gap_count} stream gap event(s) included)") } else { String::new() },
@@ -433,9 +438,41 @@ fn copy(d: &Map<String, Value>, attrs: &mut Map<String, Value>, keys: &[(&str, &
     }
 }
 
+/// Rollup counts for the allowed requests in a batch that are past `positions` (the positions
+/// before this batch), so rows already counted in an earlier delivery are skipped. Rows without an
+/// ID can't be told apart and are always counted.
+fn allowed_requests(
+    host: &str,
+    source: &str,
+    rows: &[StreamItem],
+    positions: &Positions,
+    recv: DateTime<Utc>,
+) -> Vec<Count> {
+    rows.iter()
+        .filter(|item| item.event == "request" && truthy(item.data.get("action")))
+        .filter(|item| {
+            let key = format!("{}/{}", str_(&item.data, "orgId").unwrap_or(""), item.event);
+            match (int(&item.data, "id"), positions.get(&key)) {
+                (Some(id), Some(&last)) => id > last,
+                _ => true,
+            }
+        })
+        .map(|item| Count {
+            ts: row_time(item).unwrap_or(recv),
+            host: host.into(),
+            source: source.into(),
+            category: Category::Network,
+            action: "request.allowed".into(),
+            outcome: Outcome::Success,
+            severity: Severity::Debug,
+            n: 1,
+        })
+        .collect()
+}
+
 /// Record the row IDs of a batch in `state`, returning a `stream.gap` event for each log table
 /// whose IDs jumped past the last one seen
-fn track_gaps(host: &str, source: &str, rows: &[StreamItem], state: &mut GapState, recv: DateTime<Utc>) -> Vec<Event> {
+fn track_rows(host: &str, source: &str, rows: &[StreamItem], state: &mut Positions, recv: DateTime<Utc>) -> Vec<Event> {
     let mut batch: BTreeMap<String, (i64, i64)> = BTreeMap::new();
     for item in rows {
         let Some(id) = int(&item.data, "id") else { continue };
@@ -580,7 +617,7 @@ mod tests {
 
     #[test]
     fn detects_gaps_between_batches() {
-        let mut state = GapState::new();
+        let mut state = Positions::new();
         let batch = |ids: &[i64]| -> Vec<StreamItem> {
             ids.iter()
                 .map(|id| {
@@ -589,10 +626,10 @@ mod tests {
                 .collect()
         };
         let now = Utc::now();
-        assert!(track_gaps("vps-a", "p", &batch(&[1, 2, 3]), &mut state, now).is_empty(), "first batch");
-        assert!(track_gaps("vps-a", "p", &batch(&[4, 5]), &mut state, now).is_empty(), "contiguous");
-        assert!(track_gaps("vps-a", "p", &batch(&[3, 4]), &mut state, now).is_empty(), "redelivery");
-        let gaps = track_gaps("vps-a", "p", &batch(&[9]), &mut state, now);
+        assert!(track_rows("vps-a", "p", &batch(&[1, 2, 3]), &mut state, now).is_empty(), "first batch");
+        assert!(track_rows("vps-a", "p", &batch(&[4, 5]), &mut state, now).is_empty(), "contiguous");
+        assert!(track_rows("vps-a", "p", &batch(&[3, 4]), &mut state, now).is_empty(), "redelivery");
+        let gaps = track_rows("vps-a", "p", &batch(&[9]), &mut state, now);
         assert_eq!(gaps.len(), 1);
         assert_eq!(gaps[0].action, "stream.gap");
         assert_eq!(gaps[0].attrs["missing"], 3);
@@ -613,7 +650,7 @@ mod tests {
         let store = Store::open(dir.join("events.db")).unwrap();
         let ctx = SourceContext { host: "vps-a".into(), store: store.clone(), shutdown: CancellationToken::new() };
         let webhook = Arc::new(PangolinWebhook::new(config).unwrap());
-        let shared = Arc::new(Shared { webhook, ctx, gaps: Mutex::new(GapState::new()) });
+        let shared = Arc::new(Shared { webhook, ctx, positions: Mutex::new(Positions::new()) });
         (router(shared), store)
     }
 
@@ -632,14 +669,14 @@ mod tests {
 
         let res = app.clone().oneshot(post("s3cret", SAMPLE)).await.unwrap();
         assert_eq!(res.status(), StatusCode::OK);
-        let stored = store.events(EventQuery::default()).await.unwrap();
+        let stored = store.events(EventQuery::default()).await.unwrap().events;
         assert_eq!(stored.len(), 5);
         assert!(stored.iter().all(|e| e.raw_ref.is_some()));
 
         // Pangolin resends after a lost response: nothing new
         let res = app.oneshot(post("s3cret", SAMPLE)).await.unwrap();
         assert_eq!(res.status(), StatusCode::OK);
-        assert_eq!(store.events(EventQuery::default()).await.unwrap().len(), 5);
+        assert_eq!(store.events(EventQuery::default()).await.unwrap().events.len(), 5);
         assert!(store.checkpoint("pangolin").await.unwrap().unwrap().contains("org-1/access"));
     }
 
@@ -651,7 +688,7 @@ mod tests {
         let no_auth = Request::post("/").body(Body::from(SAMPLE)).unwrap();
         assert_eq!(app.clone().oneshot(no_auth).await.unwrap().status(), StatusCode::UNAUTHORIZED);
         assert_eq!(app.oneshot(post("s3cret", "{oops")).await.unwrap().status(), StatusCode::BAD_REQUEST);
-        assert!(store.events(EventQuery::default()).await.unwrap().is_empty());
+        assert!(store.events(EventQuery::default()).await.unwrap().events.is_empty());
     }
 
     #[tokio::test]
@@ -662,9 +699,58 @@ mod tests {
             |id: i64| json!([{"event": "action", "data": {"id": id, "orgId": "org-1", "action": "x"}}]).to_string();
         app.clone().oneshot(post("s3cret", &row(1))).await.unwrap();
         app.oneshot(post("s3cret", &row(50))).await.unwrap();
-        let gaps = store.events(EventQuery { action: Some("stream.gap".into()), ..Default::default() }).await.unwrap();
+        let q = EventQuery {
+            filter: oversight_core::api::EventFilter { action: Some("stream.gap".into()), ..Default::default() },
+            ..Default::default()
+        };
+        let gaps = store.events(q).await.unwrap().events;
         assert_eq!(gaps.len(), 1);
         assert_eq!(gaps[0].attrs["missing"], 48);
+    }
+
+    async fn allowed_total(store: &Store) -> u64 {
+        let q = oversight_core::api::StatsQuery {
+            filter: oversight_core::api::EventFilter {
+                action: Some("request.allowed".into()),
+                since: Some(DateTime::from_timestamp(1_789_990_000, 0).unwrap()),
+                ..Default::default()
+            },
+            bucket: Some(oversight_core::api::Bucket::Day),
+            ..Default::default()
+        };
+        store.stats(q).await.unwrap().total
+    }
+
+    #[tokio::test]
+    async fn counts_allowed_requests_once() {
+        for detect_gaps in [true, false] {
+            let dir = tempfile::tempdir().unwrap();
+            let (app, store) = server(dir.path(), detect_gaps).await;
+            assert_eq!(app.clone().oneshot(post("s3cret", SAMPLE)).await.unwrap().status(), StatusCode::OK);
+            assert_eq!(allowed_total(&store).await, 1);
+            // A redelivery isn't counted again
+            assert_eq!(app.clone().oneshot(post("s3cret", SAMPLE)).await.unwrap().status(), StatusCode::OK);
+            assert_eq!(allowed_total(&store).await, 1, "detect_gaps {detect_gaps}");
+
+            // Newer rows are, and a jump only raises a gap event with detection on
+            let row = |id: i64| json!({"event": "request", "data": {"id": id, "orgId": "org-1", "action": 1, "timestamp": 1_790_000_400}});
+            let body = json!([row(2003), row(2010)]).to_string();
+            app.oneshot(post("s3cret", &body)).await.unwrap();
+            assert_eq!(allowed_total(&store).await, 3);
+            let gaps = store
+                .events(EventQuery {
+                    filter: oversight_core::api::EventFilter {
+                        action: Some("stream.gap".into()),
+                        ..Default::default()
+                    },
+                    ..Default::default()
+                })
+                .await
+                .unwrap()
+                .events;
+            assert_eq!(gaps.len(), 0, "rows 2003 and 2010 follow 2002 in one batch: no jump between batches");
+            assert!(store.checkpoint("pangolin").await.unwrap().unwrap().contains("\"org-1/request\":2010"));
+        }
     }
 
     #[test]

@@ -304,6 +304,17 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "92d699e522242e69e3003b94ecc1f960f3a5e015aa7c5d7486e65ad01dd94f5e"
 
 [[package]]
+name = "futures-macro"
+version = "0.3.34"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "9fb9654ba8355388abeb8dcb4fc62f511300867002afc858860463bdd9fe0c44"
+dependencies = [
+ "proc-macro2",
+ "quote",
+ "syn 3.0.10",
+]
+
+[[package]]
 name = "futures-sink"
 version = "0.3.34"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -322,6 +333,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "0d50a92467f8ba5dd6e3ee5d4bd04d73ab2e4e1c44474a0674821dfce14b79bc"
 dependencies = [
  "futures-core",
+ "futures-macro",
  "futures-task",
  "pin-project-lite",
  "slab",
@@ -613,14 +625,17 @@ checksum = "384b8ab6d37215f3c5301a95a4accb5d64aa607f1fcb26a11b5303878451b4fe"
 
 [[package]]
 name = "oversight-agent"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "anyhow",
  "axum",
+ "chrono",
+ "futures-util",
  "oversight-client",
  "oversight-core",
  "oversight-sources",
  "oversight-store",
+ "serde",
  "serde_json",
  "tempfile",
  "tokio",
@@ -630,7 +645,7 @@ dependencies = [
 
 [[package]]
 name = "oversight-cli"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "anyhow",
  "chrono",
@@ -647,8 +662,9 @@ dependencies = [
 
 [[package]]
 name = "oversight-client"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
+ "chrono",
  "http-body-util",
  "hyper",
  "hyper-util",
@@ -662,19 +678,20 @@ dependencies = [
 
 [[package]]
 name = "oversight-core"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "chrono",
  "schemars",
  "serde",
  "serde_json",
+ "serde_urlencoded",
  "thiserror",
  "uuid",
 ]
 
 [[package]]
 name = "oversight-sources"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "anyhow",
  "axum",
@@ -694,7 +711,7 @@ dependencies = [
 
 [[package]]
 name = "oversight-store"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "chrono",
  "oversight-core",

@@ -6,7 +6,10 @@ use std::time::Duration;
 
 use oversight_client::{ClientError, LocalClient};
 use oversight_core::AgentConfig;
-use oversight_core::api::EventQuery;
+use oversight_core::api::{
+    Bucket, CheckStatus, Dimension, EventFilter, EventQuery, StatsQuery, StreamQuery, StreamedEvent,
+};
+use oversight_core::event::Outcome;
 use oversight_core::event::Severity;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio_util::sync::CancellationToken;
@@ -70,6 +73,161 @@ async fn wait_for_socket(client: &LocalClient) {
     panic!("agent didn't come up");
 }
 
+async fn query(client: &LocalClient, filter: EventFilter) -> Vec<oversight_core::Event> {
+    client.events(&EventQuery { filter, ..Default::default() }).await.unwrap().events
+}
+
+/// A running agent with a Pangolin webhook, stopped and awaited by [`Agent::stop`]
+struct Agent {
+    _dir: tempfile::TempDir,
+    port: u16,
+    client: LocalClient,
+    shutdown: CancellationToken,
+    task: tokio::task::JoinHandle<anyhow::Result<()>>,
+}
+
+impl Agent {
+    async fn start() -> Self {
+        let dir = tempfile::tempdir().unwrap();
+        let port = free_port();
+        let config = config(dir.path(), port);
+        let client = LocalClient::new(&config.socket);
+        let shutdown = CancellationToken::new();
+        let task = tokio::spawn(oversight_agent::run(config, shutdown.clone()));
+        wait_for_socket(&client).await;
+        Self { _dir: dir, port, client, shutdown, task }
+    }
+
+    async fn stop(self) {
+        self.shutdown.cancel();
+        tokio::time::timeout(Duration::from_secs(10), self.task).await.expect("agent stops").unwrap().unwrap();
+    }
+}
+
+async fn next(stream: &mut oversight_client::EventStream) -> StreamedEvent {
+    tokio::time::timeout(Duration::from_secs(10), stream.next()).await.expect("an event in time").unwrap().unwrap()
+}
+
+#[tokio::test]
+async fn streams_new_events_live_and_resumes() {
+    let agent = Agent::start().await;
+    let c = &agent.client;
+    let mut all = c.stream(&StreamQuery::default()).await.unwrap();
+    let warn_filter = EventFilter { severity: Some(Severity::Warn), ..Default::default() };
+    let mut warn = c.stream(&StreamQuery { filter: warn_filter, after: None }).await.unwrap();
+
+    assert_eq!(post(agent.port, "s3cret", SAMPLE).await, 200);
+    let mut seqs = Vec::new();
+    for _ in 0..5 {
+        seqs.push(next(&mut all).await.seq);
+    }
+    assert_eq!(seqs, vec![1, 2, 3, 4, 5]);
+    let w = next(&mut warn).await;
+    assert_eq!((w.event.action.as_str(), w.event.outcome), ("access", Outcome::Failure));
+    assert_eq!(warn.last_seq(), Some(w.seq));
+
+    // Reconnecting after seq 2 replays exactly what came later
+    let mut resumed = c.stream(&StreamQuery { after: Some(2), ..Default::default() }).await.unwrap();
+    for seq in 3..=5 {
+        assert_eq!(next(&mut resumed).await.seq, seq);
+    }
+
+    // Open streams end when the agent stops, instead of holding up its shutdown
+    agent.stop().await;
+    assert!(all.next().await.is_none());
+}
+
+#[tokio::test]
+async fn a_burst_larger_than_the_live_buffer_arrives_complete() {
+    let agent = Agent::start().await;
+    let mut stream = agent.client.stream(&StreamQuery::default()).await.unwrap();
+    let rows: Vec<_> = (1..=3000)
+        .map(|id| serde_json::json!({"event": "action", "data": {"id": id, "orgId": "org-1", "action": "x"}}))
+        .collect();
+    // Not reading meanwhile, so the stream falls behind the live channel and has to catch up
+    assert_eq!(post(agent.port, "s3cret", &serde_json::to_string(&rows).unwrap()).await, 200);
+    for seq in 1..=3000 {
+        assert_eq!(next(&mut stream).await.seq, seq);
+    }
+    agent.stop().await;
+}
+
+#[tokio::test]
+async fn stats_checks_and_manifest() {
+    let agent = Agent::start().await;
+    let c = &agent.client;
+    assert_eq!(post(agent.port, "s3cret", SAMPLE).await, 200);
+
+    let since = chrono::DateTime::from_timestamp(1_789_990_000, 0).unwrap();
+    let q = StatsQuery {
+        filter: EventFilter { since: Some(since), ..Default::default() },
+        group_by: Some("action".into()),
+        bucket: Some(Bucket::Day),
+    };
+    let stats = c.stats(&q).await.unwrap();
+    // 5 events plus the allowed request, which is only counted
+    assert_eq!(stats.total, 6);
+    let action = |a: &str| stats.series.iter().find(|s| s.group[&Dimension::Action] == a).map(|s| s.total);
+    assert_eq!(action("access"), Some(2));
+    assert_eq!(action("request.allowed"), Some(1));
+
+    let manifest = c.manifest().await.unwrap();
+    let ids: Vec<_> = manifest[0].checks.iter().map(|c| c.id.as_str()).collect();
+    assert_eq!(ids, ["source.pangolin", "stream.pangolin"]);
+
+    // The source turns ok once it has been running for a moment
+    let mut status = CheckStatus::Unknown;
+    for _ in 0..100 {
+        let checks = c.checks().await.unwrap();
+        assert_eq!(checks[0].host, "vps-a");
+        status = checks[0].checks.iter().find(|c| c.id == "source.pangolin").unwrap().status;
+        if status == CheckStatus::Ok {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    assert_eq!(status, CheckStatus::Ok);
+    let checks = c.checks().await.unwrap();
+    assert_eq!(checks[0].checks.iter().find(|c| c.id == "stream.pangolin").unwrap().status, CheckStatus::Ok);
+
+    // A query the store can't answer is the caller's mistake, not the agent's
+    let bad = c.events(&EventQuery { q: Some("ab".into()), ..Default::default() }).await;
+    assert!(matches!(bad, Err(ClientError::Rejected(_))), "{bad:?}");
+    let bad = c.stats(&StatsQuery { group_by: Some("ip".into()), ..Default::default() }).await;
+    assert!(matches!(bad, Err(ClientError::Rejected(_))), "{bad:?}");
+
+    let status = c.status().await.unwrap();
+    assert_eq!(status.health.host, "vps-a");
+    agent.stop().await;
+}
+
+#[tokio::test]
+async fn a_failing_source_is_a_crit_check() {
+    let dir = tempfile::tempdir().unwrap();
+    // Take the webhook's port first, so the source can't bind it
+    let taken = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let config = config(dir.path(), taken.local_addr().unwrap().port());
+    let client = LocalClient::new(&config.socket);
+    let shutdown = CancellationToken::new();
+    let agent = tokio::spawn(oversight_agent::run(config, shutdown.clone()));
+    wait_for_socket(&client).await;
+
+    let mut check = None;
+    for _ in 0..100 {
+        let checks = client.checks().await.unwrap();
+        let c = checks[0].checks.iter().find(|c| c.id == "source.pangolin").unwrap().clone();
+        if c.status == CheckStatus::Crit {
+            check = Some(c);
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    let check = check.expect("source check turns crit");
+    assert!(check.detail.unwrap().contains("binding"));
+    shutdown.cancel();
+    agent.await.unwrap().unwrap();
+}
+
 #[tokio::test]
 async fn webhook_to_cli_round_trip() {
     let dir = tempfile::tempdir().unwrap();
@@ -84,9 +242,9 @@ async fn webhook_to_cli_round_trip() {
     assert_eq!(post(port, "wrong", SAMPLE).await, 401);
     assert_eq!(post(port, "s3cret", SAMPLE).await, 200);
 
-    let events = client.events(&EventQuery::default()).await.unwrap();
+    let events = client.events(&EventQuery::default()).await.unwrap().events;
     assert_eq!(events.len(), 5);
-    let warn = client.events(&EventQuery { severity: Some(Severity::Warn), ..Default::default() }).await.unwrap();
+    let warn = query(&client, EventFilter { severity: Some(Severity::Warn), ..Default::default() }).await;
     assert_eq!(warn.len(), 1);
     assert_eq!(warn[0].action, "access");
 
@@ -121,10 +279,10 @@ async fn events_survive_a_restart() {
     let shutdown = CancellationToken::new();
     let agent = tokio::spawn(oversight_agent::run(config.clone(), shutdown.clone()));
     wait_for_socket(&client).await;
-    assert_eq!(client.events(&EventQuery::default()).await.unwrap().len(), 5);
+    assert_eq!(client.events(&EventQuery::default()).await.unwrap().events.len(), 5);
     // The same batch again after the restart is still recognised as already stored
     assert_eq!(post(port, "s3cret", SAMPLE).await, 200);
-    assert_eq!(client.events(&EventQuery::default()).await.unwrap().len(), 5);
+    assert_eq!(client.events(&EventQuery::default()).await.unwrap().events.len(), 5);
     shutdown.cancel();
     agent.await.unwrap().unwrap();
 }

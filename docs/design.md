@@ -3,7 +3,8 @@
 Oversight collects health and security events from a small fleet of self-hosted Linux machines,
 stores them, and serves them to a command line client and (later) a mobile and desktop app.
 
-Status: **design / planning**. Nothing described here is implemented yet.
+Status: **in development**. M0 to M2 are built (see [v1 milestones](#v1-milestones)); later parts
+of this document are still plans.
 
 > All hostnames, domains and addresses in this document are placeholders (`example.com`,
 > `192.168.x.x`, `vps-a`, `vps-b`, `homelab`). Never commit real ones, see [Privacy](#privacy).
@@ -70,7 +71,10 @@ One binary with two roles.
   between them.
 - **Hub-to-hub replication** is a pull of "events from origin X after cursor N", inserted
   idempotently by event ID. Events are append-only with a single origin, so nothing conflicts. The
-  only mutable state (e.g. acknowledgements) uses last-writer-wins.
+  only mutable state (e.g. acknowledgements) uses last-writer-wins. The cursor is the serving
+  store's sequence number (`seq`, see [Storage](#storage)), not the event ID: IDs are created
+  before commit and several sources commit concurrently, so a reader could see a newer ID before
+  an older one is committed and skip it.
 
 ### Who reports what
 1. **A host reports what it observes about itself.** Its events go to the hubs (edges) or into its
@@ -177,6 +181,9 @@ Requirements this puts on the agent's Pangolin webhook source:
   `system`, severity `warn`) so the loss is visible. Row IDs are shared by all of a Pangolin
   instance's organizations, so with more than one organization the IDs a destination sees skip
   legitimately; the source's `detectGaps` option turns this off for such hosts.
+- **Positions.** The last row ID seen per organization and log type is the source's checkpoint,
+  committed with each batch. It's kept even with `detectGaps` off, since counting allowed requests
+  depends on it.
 - **Bind before the address exists.** The webhook usually listens on the container bridge's
   gateway address, which only exists once podman creates the bridge. It binds with
   `IP_FREEBIND`, so the agent never waits for the container stack.
@@ -190,7 +197,7 @@ How the webhook source maps Pangolin's log types (implemented in
 | `connection` | `network` | `connection` | success | `info` | client (user in attrs) / private resource |
 | `action` | `config` | `admin.<action>` | success | `notice` | user or API key |
 | `request`, denied | `security` | `request.denied` | failure | `info` | user if any / resource |
-| `request`, allowed | dropped: high volume and not security events; counted by M2's rollups |
+| `request`, allowed | no event (high volume, not security events): counted in the rollups as `network` / `request.allowed` / `success` / `debug`. Only rows past the stored position are counted, so a redelivery isn't counted twice | | | | |
 | anything else | `pangolin` | the log type | unknown | `info` | the whole row kept in `attrs.data` |
 
 Names (users, clients, resources) are looked up read-only in Pangolin's database, which is in WAL
@@ -215,10 +222,10 @@ Field names borrow from the Elastic Common Schema (ECS) where it has a suitable 
 
 | Field | Description |
 |---|---|
-| `id` | UUIDv7: time-ordered, globally unique, also the replication cursor |
+| `id` | UUIDv7: time-ordered, globally unique |
 | `ts`, `recv` | when it happened, when the agent received it |
 | `host` | originating host |
-| `source` | e.g. `pangolin.webhook`, `journal.sshd`, `cscli.decisions` |
+| `source` | the ID of the source that produced it, from the config, e.g. `pangolin` |
 | `category` | `auth`, `network`, `security`, `service`, `backup`, `system`, `config` |
 | `action` | e.g. `login`, `client.connect`, `ban`, `unit.failed`, `backup.completed` |
 | `outcome` | `success`, `failure`, `unknown` |
@@ -246,6 +253,13 @@ A check has `id`, `kind`, `status` (`ok`, `warn`, `crit`, `unknown`), `since`, `
 Each agent publishes a **manifest** of the checks it runs. Clients build each host's view from it,
 so a new kind of host needs no client changes.
 
+Until check sources exist (after v1), the checks describe the agent's own sources. Their state is
+kept in memory, so after a restart every source starts at `unknown` again.
+- `source.<id>` (kind `source`): `unknown` until the source has run for two seconds, then `ok`;
+  `crit` while it is failing and being restarted, with the error in `detail`.
+- `stream.<id>` (kind `stream`), for a Pangolin webhook with `detectGaps`: `warn` for 24 hours
+  after a `stream.gap` event, `ok` otherwise.
+
 ## Storage
 
 SQLite in WAL mode, one store per agent (`events.db` in the data directory).
@@ -254,22 +268,39 @@ SQLite in WAL mode, one store per agent (`events.db` in the data directory).
   queued at that moment (up to 256) and commits them in one transaction, then answers each. There
   is no fixed delay: under load requests queue up and share commits, and a lone request commits
   at once. `synchronous=FULL`, so an acknowledged webhook survives power loss, not just a crash.
-- **Atomic batches.** A write holds a raw payload, the events parsed from it and the source's new
-  checkpoint, committed together, so a source never records progress without its events.
+- **Atomic batches.** A write holds a raw payload, the events parsed from it, counters and the
+  source's new checkpoint, committed together, so a source never records progress without its
+  data.
 - **Readers** open their own read-only connections and never wait for the writer.
 - **Narrow `events` table** keyed by the event ID as text (UUIDv7 text sorts by time, and allows
   lookup by prefix), indexed on `(ts)`, `(host, ts)` and `(category, action, ts)`, with a unique
-  `fingerprint`. The complete event is kept as JSON in a `data` column. Frequently filtered
-  `attrs` fields (e.g. `origin.ip`, `actor.name`) become indexed generated columns in M2.
+  `fingerprint`. The complete event is kept as JSON in a `data` column. Frequently filtered fields
+  of that JSON are indexed virtual generated columns: `origin_ip`, `actor` and `target` (the name,
+  else the ID), each indexed with `ts`.
+- **Sequence numbers.** The writer gives each new event the next `seq`, in commit order. The last
+  one handed out is kept in a `meta` table, so numbers are never reused even after retention
+  deletes every event. `seq` is where a live stream resumes and the replication cursor.
 - **Raw payloads** in a separate zstd-compressed table, stored only when at least one of their
   events is new, so redeliveries don't keep copies.
 - **Checkpoints** in their own table, one row per source.
-- **Rollup tables**: counts per minute and per hour by host, category, action, outcome and severity,
-  updated on insert. Graphs read rollups, never raw events.
-- **Metrics** in their own table with downsampling.
-- **One database file per month**, combined with `ATTACH`, so retention deletes a file instead of
-  running large `DELETE`s.
-- **FTS5** for free-text search in drill-in.
+- **Rollup tables**: counts per minute (`rollup_1m`) and per hour (`rollup_1h`) by host, source,
+  category, action, outcome and severity, in UTC buckets by event time, updated in the same
+  transaction as the events (only for new ones, so duplicates aren't counted). Sources can also
+  add counts with no event behind them, e.g. Pangolin's allowed requests. Graphs read rollups,
+  never raw events.
+- **Full-text search**: a contentless FTS5 table with the `trigram` tokenizer, keyed by `seq`. It
+  indexes the host, action, actor and target names and IDs, origin and every attribute value, and
+  matches substrings case-insensitively (so parts of IPs and paths work). Every search term is
+  quoted, so FTS5's query syntax is never interpreted; terms need at least 3 characters.
+- **Metrics** in their own table with downsampling (M5).
+- **One database file.** Monthly files combined with `ATTACH` were considered and rejected: SQLite
+  attaches at most 10 databases while a hub keeps 13 months of events, a commit spanning attached
+  databases isn't atomic in WAL mode (breaking atomic batches), and deduplication, ID lookup and
+  search would all have to span files. Retention instead deletes in chunks, and
+  `auto_vacuum = INCREMENTAL` returns the space. Revisit only if measured volumes demand it.
+- **Schema versions** in `PRAGMA user_version`, migrated in place at startup in one transaction.
+  Version 2 (M2) added `seq`, the generated columns, rollups and search, filled from the events
+  already stored. An older agent refuses a newer database.
 
 ### Retention defaults
 
@@ -282,6 +313,13 @@ Overridable per host in Nix.
 | metrics, raw samples | 48 hours | 48 hours |
 | metrics, 5-minute averages | 30 days | 30 days |
 | metrics, hourly averages | 1 year | 1 year |
+| rollups, per minute | 14 days | 14 days |
+| rollups, per hour | as events | as events |
+
+The agent's retention job runs a minute after startup and then daily. It deletes events by event
+time and raw payloads by receive time, a chunk of 2000 at a time through the writer so webhook
+commits aren't held up, then runs `PRAGMA incremental_vacuum`. Minute rollups are kept for a
+fixed 14 days, which is as far back as statistics with buckets under an hour can go.
 
 Rejected alternatives: DuckDB (single writer, too heavy for a small VPS), fjall/redb (would need a
 custom query layer), VictoriaLogs/Loki/ClickHouse (extra services and memory, breaks the single
@@ -290,23 +328,46 @@ binary).
 ## Query API
 
 Defined once in `core` (`crates/core/src/api.rs`), served the same way by hubs (whole fleet) and
-edges (local only). JSON over HTTPS with mTLS, WebSocket for streams. Every path is under `/v1`.
-Errors are `{"error": "..."}` with a non-2xx status.
+edges (local only). JSON over HTTPS with mTLS, Server-Sent Events for the stream. Every path is
+under `/v1`. Errors are `{"error": "..."}` with a non-2xx status; a query the agent can't answer
+(a bad filter value, cursor or search term) is a 400.
+
+**Filters**, shared by events, stats and the stream: `since`, `until` (event time), `host`,
+`source`, `category`, `action`, `outcome`, `severity` (at or above), `ip` (origin), `actor` and
+`target` (name, else ID). Stats can't use the last three, since rollups don't keep them.
 
 | Endpoint | Purpose | Since |
 |---|---|---|
 | `GET /v1/health` | host name and agent version | M1 |
-| `GET /v1/events?since&until&host&source&category&action&severity&limit` | filtered list, newest first, at most 1000 | M1 |
+| `GET /v1/events?<filters>&q&cursor&limit` | `{events, next_cursor, head_seq}`: newest first, at most 1000; `q` is full-text search | M1, M2 |
 | `GET /v1/events/{id}` | full detail plus raw payload; a unique ID prefix of at least 4 characters works (404 none, 409 several) | M1 |
-| `GET /v1/events?...&q&cursor` | full-text search and paging | M2 |
-| `GET /v1/stats?group_by&bucket&range` | graph data, from the rollups | M2 |
+| `GET /v1/stats?<filters>&group_by&bucket` | graph data from the rollups | M2 |
 | `GET /v1/metrics/{series}?range` | resolution picked automatically from the range | M5 |
-| `GET /v1/checks` | current state of every check on every host | M2 |
+| `GET /v1/checks` | current state of every check, per host | M2 |
 | `GET /v1/manifest` | checks each host runs | M2 |
-| `WS /v1/stream?<same filters>` | live tail | M2 |
+| `GET /v1/stream?<filters>&after` | live tail as Server-Sent Events | M2 |
 
-In M1 the API is served only on the local Unix socket (mode 0660, so the socket's group decides
-who may query). Remote access over mTLS comes in M3.
+- **Paging** is by keyset: `next_cursor` is the last event's `<ts in ms>_<id>`, and clients treat
+  it as opaque. It's absent on the last page. Pages only go back in time.
+- **Stats** answer `{start, bucket, buckets, group_by, series, total}`. `group_by` is a
+  comma-separated list of host, source, category, action, outcome and severity. Each series is
+  dense (one count per bucket from `start`), largest first; past 20, the rest are summed into one
+  `other` series. `since` defaults to 24 hours ago, `until` to now. `bucket` is 1m, 5m, 15m, 1h,
+  6h or 1d, picked from the range when left out (aiming for at most 200 buckets). Buckets are UTC,
+  and `start` is `since` rounded down to the bucket. Buckets under an hour read the minute
+  rollups, so they reach back 14 days; at most 5000 buckets per query.
+- **The stream** sends one `event` message per event, with the event's `seq` as its `id` and the
+  event JSON as `data`, plus a keepalive comment every 30 seconds. With `after`, stored events
+  after that `seq` are replayed first; without it, only new ones are sent. `head_seq` in an events
+  page is the matching starting point: list, then stream with `after=head_seq`. A client that
+  reconnects with the last `seq` it got misses nothing, and a stream that falls behind the live
+  feed catches up from the store. `q` isn't available on the stream.
+- **Why SSE rather than WebSocket**: the tail flows one way only, and SSE is plain HTTP on the same
+  hyper stack as every other request, working the same over the Unix socket and mTLS. Anything a
+  client sends back (e.g. acknowledgements) can be a normal request.
+
+The API is served only on the local Unix socket (mode 0660, so the socket's group decides who may
+query). Remote access over mTLS comes in M3.
 
 The config and wire schemas are versioned. Clients render unknown check kinds as a generic status
 row.
@@ -321,9 +382,11 @@ One `oversight` binary runs both the agent and the client.
 
 ```
 oversight agent --config <file>                       # the daemon, run by systemd (role is in the config)
-oversight status                                      # fleet overview: hosts, checks, recent crits
+oversight status                                      # overview: checks, last day by severity, recent warnings
 oversight events --since 24h --host vps-a --category auth --severity warn
-oversight events -f --category security               # live tail
+oversight events --ip 192.0.2.7 -q wp-login           # more filters and full-text search
+oversight events --page <cursor>                      # the next page, as printed after a full one
+oversight events -f --category security               # live tail, reconnecting after agent restarts
 oversight show <event-id>                             # drill-in, including raw payload
 oversight stats --by action --bucket 1h --since 7d    # tables, sparklines on a terminal
 oversight checks [--failing]
@@ -334,7 +397,8 @@ oversight config validate <file>                      # used by the Nix build
 - **Target**: with no target, the CLI talks to the local agent over a Unix socket whose group
   controls access. That still works with the network down. `--hub <name>` goes remote over mTLS
   with a user key from `~/.config/oversight/client.toml`.
-- **Output**: human-readable tables by default, `--json` / NDJSON for scripting. Formatting is
+- **Output**: human-readable tables by default, `--json` on every query command (NDJSON for event
+  lists and the live tail) for scripting. Formatting is
   separate from `oversight-client`, so a terminal dashboard can be added later on the same client.
 - **v1 is plain output.** A `tui` dashboard is deferred.
 
@@ -433,7 +497,7 @@ existing installs.
 | Crate | Contents |
 |---|---|
 | `core` | event, metric and check types; query and wire types; config schema |
-| `store` | SQLite schema, rollups, retention, monthly files |
+| `store` | SQLite schema and migrations, rollups, search, retention |
 | `sources` | one module per collector, each behind a feature flag |
 | `agent` | event bus, sinks, replication, API server |
 | `client` | API client shared by the CLI and the apps |
@@ -485,10 +549,18 @@ on a staging VM with real Pangolin deliveries.
 displays its full detail.
 
 ### M2: Query API, statistics and live stream
-- Rollup tables, cursor paging, full filters and full-text search.
-- `/stats`, `/checks`, `/manifest`, `WS /stream`.
-- CLI `status`, `stats`, `checks`, `events -f`, `--json` everywhere.
-- Retention: monthly files, defaults above, cleanup timer.
+**Status: built** (v0.3.0), tested locally with a synthetic week of events. Done once verified on
+the staging VM with a week of real Pangolin deliveries.
+
+- Store schema version 2, migrated in place: sequence numbers, indexed generated columns, rollup
+  tables, trigram full-text search, incremental auto-vacuum.
+- Cursor paging, filters on outcome, origin IP, actor and target, full-text search.
+- Pangolin's allowed requests counted in the rollups, once per row.
+- `/stats`, `/checks`, `/manifest` and the `/stream` live tail (Server-Sent Events).
+- Checks from the agent's own sources until check sources exist.
+- CLI `status`, `stats`, `checks`, `events -f`, `events --page` and `-q`, `--json` everywhere.
+- Retention job with the defaults above. One database file (monthly files rejected, see
+  [Storage](#storage)).
 
 **Done when** the CLI shows aggregated statistics for a week of Pangolin access and live-tails new
 events.
@@ -503,7 +575,7 @@ events.
 rejected.
 
 ### M4: Hub to hub
-- Replication by origin cursor, idempotent inserts.
+- Replication by origin and `seq` cursor, idempotent inserts.
 - Peer heartbeat and "peer silent" events from the observer.
 - Fingerprint deduplication.
 - CLI fleet-wide queries from either hub, with failover.

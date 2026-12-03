@@ -94,7 +94,7 @@ impl Source for PangolinClients {
                     }
                 };
                 let checkpoint = Some((id.clone(), serde_json::to_string(&now)?));
-                ctx.store.write(WriteBatch { raw: None, events, checkpoint }).await?;
+                ctx.store.write(WriteBatch { events, checkpoint, ..Default::default() }).await?;
                 known = Some(now);
             }
         })
@@ -198,13 +198,13 @@ mod tests {
 
         // The first poll only seeds the state
         eventually(|| async { store.checkpoint("clients").await.unwrap().is_some() }).await;
-        assert!(store.events(EventQuery::default()).await.unwrap().is_empty());
+        assert!(store.events(EventQuery::default()).await.unwrap().events.is_empty());
 
         pangolin.execute("UPDATE clients SET online = 1 WHERE clientId = 11", []).unwrap();
         pangolin.execute("UPDATE clients SET online = 0 WHERE clientId = 12", []).unwrap();
-        eventually(|| async { store.events(EventQuery::default()).await.unwrap().len() == 2 }).await;
+        eventually(|| async { store.events(EventQuery::default()).await.unwrap().events.len() == 2 }).await;
 
-        let events = store.events(EventQuery::default()).await.unwrap();
+        let events = store.events(EventQuery::default()).await.unwrap().events;
         let mut actions: Vec<_> = events.iter().map(|e| e.action.as_str()).collect();
         actions.sort();
         assert_eq!(actions, vec!["client.connect", "client.disconnect"]);
