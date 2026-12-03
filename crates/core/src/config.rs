@@ -15,6 +15,9 @@ use serde::{Deserialize, Serialize};
 /// The only config format version this agent understands
 pub const CONFIG_VERSION: u32 = 1;
 
+/// `source` of events the agent raises itself, so not available as a source ID
+pub const SELF_SOURCE: &str = "oversight";
+
 /// Top-level agent config
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
@@ -75,6 +78,9 @@ pub struct Retention {
     pub metric5m_days: Option<u32>,
     /// Hourly metric averages, in days (default 365)
     pub metric1h_days: Option<u32>,
+    /// Largest the database may grow, in MiB (default 4096 on a hub, 1024 on an edge). Past it the
+    /// oldest data is deleted early: raw payloads first, then low-severity events, then any.
+    pub max_database_mb: Option<u32>,
 }
 
 /// [`Retention`] with every default filled in
@@ -85,6 +91,7 @@ pub struct EffectiveRetention {
     pub metric_raw_hours: u32,
     pub metric5m_days: u32,
     pub metric1h_days: u32,
+    pub max_database_mb: u32,
 }
 
 impl Retention {
@@ -98,6 +105,10 @@ impl Retention {
             metric_raw_hours: self.metric_raw_hours.unwrap_or(48),
             metric5m_days: self.metric5m_days.unwrap_or(30),
             metric1h_days: self.metric1h_days.unwrap_or(365),
+            max_database_mb: self.max_database_mb.unwrap_or(match role {
+                Role::Hub => 4096,
+                Role::Edge => 1024,
+            }),
         }
     }
 }
@@ -133,15 +144,29 @@ pub struct PangolinWebhookSource {
     /// File holding the bearer token Pangolin sends
     pub token_file: PathBuf,
 
-    /// Pangolin's SQLite database, opened read-only to look up names for IDs
+    /// Pangolin's SQLite database, opened read-only to look up names for IDs. Prefer `dbSocket`,
+    /// which keeps the rest of that database out of the agent's reach.
     #[serde(default)]
     pub db_path: Option<PathBuf>,
+
+    /// Socket of an `oversight pangolin-db` helper to look up names through, instead of `dbPath`
+    #[serde(default)]
+    pub db_socket: Option<PathBuf>,
 
     /// Raise a `stream.gap` event when Pangolin's row IDs skip ahead, i.e. when Pangolin dropped
     /// events it couldn't deliver for 24 hours. Row IDs are shared by all of a Pangolin instance's
     /// organizations, so turn this off if it hosts more than one.
     #[serde(default = "default_true")]
     pub detect_gaps: bool,
+
+    /// Most denied requests stored as events per hour. Anyone on the internet can cause them, so
+    /// the rest are only counted, with a `request.flood` event marking the hour.
+    #[serde(default = "default_max_denied")]
+    pub max_denied_per_hour: u32,
+}
+
+fn default_max_denied() -> u32 {
+    1000
 }
 
 fn default_true() -> bool {
@@ -154,8 +179,14 @@ pub struct PangolinClientsSource {
     /// Unique source ID, used for checkpoints and in events' `source`
     pub id: String,
 
-    /// Pangolin's SQLite database, opened read-only
-    pub db_path: PathBuf,
+    /// Pangolin's SQLite database, opened read-only. Prefer `dbSocket`, which keeps the rest of
+    /// that database out of the agent's reach.
+    #[serde(default)]
+    pub db_path: Option<PathBuf>,
+
+    /// Socket of an `oversight pangolin-db` helper to query instead of `dbPath`
+    #[serde(default)]
+    pub db_socket: Option<PathBuf>,
 
     /// Seconds between polls
     #[serde(default = "default_poll_secs")]
@@ -217,6 +248,7 @@ impl AgentConfig {
             ("retention.metricRawHours", r.metric_raw_hours),
             ("retention.metric5mDays", r.metric5m_days),
             ("retention.metric1hDays", r.metric1h_days),
+            ("retention.maxDatabaseMb", r.max_database_mb),
         ] {
             if value == Some(0) {
                 problems.push(format!("{name} must be greater than 0"));
@@ -229,21 +261,27 @@ impl AgentConfig {
             let id = source.id();
             if id.is_empty() {
                 problems.push("a source has an empty id".into());
+            } else if id == SELF_SOURCE {
+                problems.push(format!("source id {id:?} is reserved for the agent's own events"));
+            } else if !valid_source_id(id) {
+                problems
+                    .push(format!("source id {id:?} must be at most 64 letters, digits, dashes, dots or underscores"));
             } else if !ids.insert(id) {
                 problems.push(format!("source id {id:?} is used more than once"));
             }
             match source {
                 SourceConfig::PangolinWebhook(s) => {
                     require_absolute(&mut problems, &format!("sources.{id}.tokenFile"), &s.token_file);
-                    if let Some(db) = &s.db_path {
-                        require_absolute(&mut problems, &format!("sources.{id}.dbPath"), db);
+                    check_db(&mut problems, id, &s.db_path, &s.db_socket, false);
+                    if s.max_denied_per_hour == 0 {
+                        problems.push(format!("sources.{id}.maxDeniedPerHour must be greater than 0"));
                     }
                     if !listens.insert(s.listen) {
                         problems.push(format!("sources.{id}.listen {} is used by another source", s.listen));
                     }
                 }
                 SourceConfig::PangolinClients(s) => {
-                    require_absolute(&mut problems, &format!("sources.{id}.dbPath"), &s.db_path);
+                    check_db(&mut problems, id, &s.db_path, &s.db_socket, true);
                     if s.interval_secs == 0 {
                         problems.push(format!("sources.{id}.intervalSecs must be greater than 0"));
                     }
@@ -260,6 +298,25 @@ fn valid_hostname(host: &str) -> bool {
         && host.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
         && !host.starts_with('-')
         && !host.ends_with('-')
+}
+
+/// Source IDs end up in check IDs, checkpoints and systemd credential names
+fn valid_source_id(id: &str) -> bool {
+    id.len() <= 64 && id.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'.' | b'_'))
+}
+
+/// A source reaches Pangolin's database by path or through a helper, not both
+fn check_db(problems: &mut Vec<String>, id: &str, path: &Option<PathBuf>, socket: &Option<PathBuf>, required: bool) {
+    for (name, value) in [("dbPath", path), ("dbSocket", socket)] {
+        if let Some(value) = value {
+            require_absolute(problems, &format!("sources.{id}.{name}"), value);
+        }
+    }
+    match (path, socket) {
+        (Some(_), Some(_)) => problems.push(format!("sources.{id} has both dbPath and dbSocket")),
+        (None, None) if required => problems.push(format!("sources.{id} needs dbPath or dbSocket")),
+        _ => {}
+    }
 }
 
 fn require_absolute(problems: &mut Vec<String>, name: &str, path: &Path) {
@@ -358,6 +415,34 @@ mod tests {
         ] {
             assert!(all.contains(expected), "missing {expected:?} in:\n{all}");
         }
+    }
+
+    #[test]
+    fn database_access_is_by_path_or_helper() {
+        let p = problems(json!({
+            "version": 1, "host": "vps-a", "role": "hub",
+            "sources": [
+                { "type": "pangolinClients", "id": "none" },
+                { "type": "pangolinClients", "id": "both", "dbPath": "/db", "dbSocket": "/s" },
+                { "type": "pangolinClients", "id": "rel", "dbSocket": "s" },
+                { "type": "pangolinClients", "id": "ok", "dbSocket": "/s" },
+                { "type": "pangolinClients", "id": "../bad", "dbSocket": "/s" },
+                { "type": "pangolinClients", "id": "oversight", "dbSocket": "/s" },
+                { "type": "pangolinWebhook", "id": "w", "listen": "192.168.10.1:9872", "tokenFile": "/t",
+                  "maxDeniedPerHour": 0 }
+            ]
+        }));
+        assert_eq!(
+            p,
+            vec![
+                "sources.none needs dbPath or dbSocket".to_owned(),
+                "sources.both has both dbPath and dbSocket".into(),
+                "sources.rel.dbSocket s must be an absolute path".into(),
+                "source id \"../bad\" must be at most 64 letters, digits, dashes, dots or underscores".into(),
+                "source id \"oversight\" is reserved for the agent's own events".into(),
+                "sources.w.maxDeniedPerHour must be greater than 0".into(),
+            ]
+        );
     }
 
     #[test]

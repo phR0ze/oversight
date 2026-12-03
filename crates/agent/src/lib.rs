@@ -28,7 +28,7 @@ pub const DB_FILE: &str = "events.db";
 
 /// Run the agent until `shutdown` is cancelled
 pub async fn run(config: AgentConfig, shutdown: CancellationToken) -> anyhow::Result<()> {
-    std::fs::create_dir_all(&config.data_dir)
+    create_private_dir(&config.data_dir)
         .with_context(|| format!("creating data directory {}", config.data_dir.display()))?;
     let store = Store::open(config.data_dir.join(DB_FILE))
         .with_context(|| format!("opening store in {}", config.data_dir.display()))?;
@@ -45,13 +45,14 @@ pub async fn run(config: AgentConfig, shutdown: CancellationToken) -> anyhow::Re
         config.socket.display()
     );
 
+    let retention = config.retention.effective(config.role);
     let checks = checks::Checks::new(&config);
     let ctx = SourceContext { host: config.host.clone(), store: store.clone(), shutdown: shutdown.clone() };
     let mut tasks = JoinSet::new();
     for source in sources {
         tasks.spawn(supervise(source, ctx.clone(), checks.clone()));
     }
-    tasks.spawn(retention::run(store.clone(), config.retention.effective(config.role), shutdown.clone()));
+    tasks.spawn(retention::run(config.host.clone(), store.clone(), retention, shutdown.clone()));
 
     let app = api::router(api::ApiState {
         host: config.host.clone(),
@@ -68,6 +69,12 @@ pub async fn run(config: AgentConfig, shutdown: CancellationToken) -> anyhow::Re
     let _ = std::fs::remove_file(&config.socket);
     tracing::info!("agent stopped");
     served.context("serving the API")
+}
+
+/// Create a directory (and its parents) only its owner can enter. An existing one is left alone.
+fn create_private_dir(path: &Path) -> std::io::Result<()> {
+    use std::os::unix::fs::DirBuilderExt;
+    std::fs::DirBuilder::new().recursive(true).mode(0o700).create(path)
 }
 
 /// Run a source, restarting it after a growing delay whenever it fails, until shutdown. Its check

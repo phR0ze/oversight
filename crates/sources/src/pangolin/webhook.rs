@@ -12,30 +12,43 @@
 //! - **Allowed HTTP requests are counted, not stored.** They're high volume and not security
 //!   events, so they only go into the rollups (as `network` / `request.allowed`); denied ones are
 //!   events. Only rows past the stored position are counted, so a redelivery isn't counted twice.
+//! - **Denied requests are capped** per hour, since anyone on the internet can cause them. Past the
+//!   cap they're only counted, and a `request.flood` event marks the hour.
+//! - **Redacted before storing.** Credentials are removed from every row (see [`crate::redact`]),
+//!   and the stored payload holds only the rows that became events.
+//! - **Authenticated first.** The token is checked before any of the body is read.
 
 use std::collections::BTreeMap;
 use std::net::{IpAddr, SocketAddr};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex as SyncMutex};
+use std::time::{Duration, Instant};
 
 use anyhow::Context;
 use axum::Router;
-use axum::body::Bytes;
-use axum::extract::{DefaultBodyLimit, State};
+use axum::body::Body;
+use axum::extract::State;
 use axum::http::{HeaderMap, StatusCode, header};
 use axum::routing::post;
 use chrono::{DateTime, Utc};
 use oversight_core::config::PangolinWebhookSource;
 use oversight_core::event::{Category, Entity, Event, Origin, Outcome, RawRef, Severity};
 use oversight_store::{Count, NewRaw, WriteBatch};
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
 use tokio::sync::Mutex;
 
-use super::{DbNames, Names, NoNames, open_db};
-use crate::{BoxFuture, Source, SourceContext};
+use super::db::{Ids, Names, PangolinDb};
+use crate::{BoxFuture, Source, SourceContext, http, redact};
 
 /// Largest request body accepted
 const MAX_BODY: usize = 16 * 1024 * 1024;
+
+/// How often rejected tokens are logged at most, so they can't flood the log
+const REJECTED_LOG: Duration = Duration::from_secs(60);
+
+/// Hours whose denied requests are remembered as counted, newest first. Longer than the 24 hours
+/// Pangolin keeps resending for.
+const DENIED_HOURS: usize = 48;
 
 pub struct PangolinWebhook {
     config: PangolinWebhookSource,
@@ -61,17 +74,17 @@ impl Source for PangolinWebhook {
 
     fn run(self: Arc<Self>, ctx: SourceContext) -> BoxFuture<anyhow::Result<()>> {
         Box::pin(async move {
-            let positions = match ctx.store.checkpoint(&self.config.id).await? {
-                Some(text) => serde_json::from_str(&text).unwrap_or_else(|e| {
+            let progress = match ctx.store.checkpoint(&self.config.id).await? {
+                Some(text) => Progress::parse(&text).unwrap_or_else(|e| {
                     tracing::warn!(source = %self.config.id, "ignoring unreadable checkpoint: {e}");
-                    Positions::new()
+                    Progress::default()
                 }),
-                None => Positions::new(),
+                None => Progress::default(),
             };
             let listener = bind(self.config.listen)?;
             tracing::info!(source = %self.config.id, "listening on {}", self.config.listen);
-            let shared = Arc::new(Shared { webhook: self.clone(), ctx: ctx.clone(), positions: Mutex::new(positions) });
-            axum::serve(listener, router(shared)).with_graceful_shutdown(ctx.shutdown.cancelled_owned()).await?;
+            let app = router(Arc::new(Shared::new(self.clone(), ctx.clone(), progress)));
+            http::serve(listener, app, http::Limits::default(), ctx.shutdown).await;
             Ok(())
         })
     }
@@ -93,93 +106,130 @@ fn bind(addr: SocketAddr) -> anyhow::Result<tokio::net::TcpListener> {
     Ok(tokio::net::TcpListener::from_std(socket.into())?)
 }
 
-/// Last row ID seen per `"<org>/<log type>"`, stored as the source's checkpoint. Always kept, even
-/// with gap detection off, since counting allowed requests relies on it.
+/// Last row ID seen per `"<org>/<log type>"`. Always kept, even with gap detection off, since
+/// counting allowed requests relies on it.
 type Positions = BTreeMap<String, i64>;
+
+/// The source's checkpoint
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Progress {
+    rows: Positions,
+    /// Denied requests stored as events per hour (Unix time / 3600)
+    #[serde(default)]
+    denied: BTreeMap<i64, u32>,
+}
+
+impl Progress {
+    /// Before 0.4.0 the checkpoint was just the positions
+    fn parse(text: &str) -> serde_json::Result<Self> {
+        serde_json::from_str(text).or_else(|e| match serde_json::from_str(text) {
+            Ok(rows) => Ok(Self { rows, ..Default::default() }),
+            Err(_) => Err(e),
+        })
+    }
+}
 
 struct Shared {
     webhook: Arc<PangolinWebhook>,
     ctx: SourceContext,
     /// Held for a whole request, so batches are processed one at a time in arrival order
-    positions: Mutex<Positions>,
+    progress: Mutex<Progress>,
+    /// When a rejected token was last logged, and how many were rejected since
+    rejected: SyncMutex<(Option<Instant>, u64)>,
+}
+
+impl Shared {
+    fn new(webhook: Arc<PangolinWebhook>, ctx: SourceContext, progress: Progress) -> Self {
+        Self { webhook, ctx, progress: Mutex::new(progress), rejected: SyncMutex::new((None, 0)) }
+    }
+
+    fn log_rejected(&self) {
+        let mut rejected = self.rejected.lock().expect("rejected lock");
+        rejected.1 += 1;
+        if rejected.0.is_none_or(|last| last.elapsed() >= REJECTED_LOG) {
+            let source = &self.webhook.config.id;
+            tracing::warn!(%source, "rejected {} request(s) with a missing or wrong token", rejected.1);
+            *rejected = (Some(Instant::now()), 0);
+        }
+    }
 }
 
 fn router(shared: Arc<Shared>) -> Router {
-    Router::new().route("/", post(receive)).layer(DefaultBodyLimit::max(MAX_BODY)).with_state(shared)
+    Router::new().route("/", post(receive)).with_state(shared)
 }
 
-async fn receive(State(shared): State<Arc<Shared>>, headers: HeaderMap, body: Bytes) -> (StatusCode, &'static str) {
+async fn receive(State(shared): State<Arc<Shared>>, headers: HeaderMap, body: Body) -> (StatusCode, &'static str) {
     let source = shared.webhook.config.id.clone();
     let auth = headers.get(header::AUTHORIZATION).map(|v| v.as_bytes()).unwrap_or_default();
     let expected = format!("Bearer {}", shared.webhook.token);
     if !constant_time_eq(auth, expected.as_bytes()) {
-        tracing::warn!(%source, "rejected a request with a missing or wrong token");
+        shared.log_rejected();
         return (StatusCode::UNAUTHORIZED, "unauthorized\n");
     }
 
-    let items = match parse_body(&body) {
+    let Ok(body) = axum::body::to_bytes(body, MAX_BODY).await else {
+        tracing::warn!(%source, "payload incomplete or larger than {MAX_BODY} bytes");
+        return (StatusCode::PAYLOAD_TOO_LARGE, "payload incomplete or too large\n");
+    };
+    let mut items = match parse_body(&body) {
         Ok(items) => items,
         Err(e) => {
             tracing::warn!(%source, "unparseable payload: {e}");
             return (StatusCode::BAD_REQUEST, "unparseable payload\n");
         }
     };
-    let content_type =
-        headers.get(header::CONTENT_TYPE).and_then(|v| v.to_str().ok()).unwrap_or("application/json").to_owned();
+    // Nothing below sees the credentials a row may have carried
+    drop(body);
+    for item in &mut items {
+        redact::object(&mut item.data);
+        redact::object(&mut item.rest);
+    }
 
     let received = items.len();
-    let mut positions = shared.positions.lock().await;
-    let raw = NewRaw::new(&source, content_type, body.to_vec());
-    let host = shared.ctx.host.clone();
-    let db_path = shared.webhook.config.db_path.clone();
-    let (raw_id, recv) = (raw.id, raw.recv);
+    let mut progress = shared.progress.lock().await;
+    let config = &shared.webhook.config;
+    let host = &shared.ctx.host;
+    let recv = Utc::now();
 
-    let counts = allowed_requests(&host, &source, &items, &positions, recv);
-    let mut next_positions = positions.clone();
-    let mut gap_events = track_rows(&host, &source, &items, &mut next_positions, recv);
-    if !shared.webhook.config.detect_gaps {
-        gap_events.clear();
-    }
-    let checkpoint = (next_positions != *positions)
-        .then(|| (source.clone(), serde_json::to_string(&next_positions).expect("positions serialize")));
-
-    let mapped = tokio::task::spawn_blocking({
-        let source = source.clone();
-        move || {
-            let names: Box<dyn Names> = match db_path.as_deref().map(open_db) {
-                Some(Ok(conn)) => Box::new(DbNames(conn)),
-                Some(Err(e)) => {
-                    tracing::warn!(%source, "Pangolin database unavailable, events carry IDs only: {e}");
-                    Box::new(NoNames)
-                }
-                None => Box::new(NoNames),
-            };
-            let mapper = Mapper { host: &host, source: &source, names: names.as_ref(), raw: Some(raw_id), recv };
-            items.iter().filter_map(|item| mapper.map(item)).collect::<Vec<_>>()
-        }
-    })
-    .await;
-    let mut events = match mapped {
-        Ok(events) => events,
-        Err(e) => {
-            tracing::error!(%source, "mapping events failed: {e}");
-            return (StatusCode::INTERNAL_SERVER_ERROR, "internal error\n");
-        }
-    };
-    let allowed = received - events.len();
+    let mut next = progress.clone();
+    let mut counts = allowed_requests(host, &source, &items, &progress.rows, recv);
     let counted = counts.len();
-    let gap_count = gap_events.len();
-    events.extend(gap_events);
+    // From all rows, including those dropped below
+    let mut own_events = track_rows(host, &source, &items, &mut next.rows, recv);
+    if !config.detect_gaps {
+        own_events.clear();
+    }
+    let gaps = own_events.len();
+    items.retain(|item| !is_allowed_request(item));
+    let allowed = received - items.len();
+    let capped =
+        cap_denied(host, &source, &mut items, &progress.rows, &mut next.denied, config.max_denied_per_hour, recv);
+    let over_cap = received - allowed - items.len();
+    counts.extend(capped.counts);
+    own_events.extend(capped.flood);
 
-    match shared.ctx.store.write(WriteBatch { raw: Some(raw), events, counts, checkpoint }).await {
+    let names = lookup_names(config, &items).await;
+    let raw = (!items.is_empty()).then(|| {
+        let body = serde_json::to_vec(&items).expect("stream items serialize");
+        NewRaw::new(&source, "application/json", body)
+    });
+    let mapper = Mapper { host, source: &source, names: &names, raw: raw.as_ref().map(|r| r.id), recv };
+    let mut events: Vec<Event> = items.iter().filter_map(|item| mapper.map(item)).collect();
+    events.extend(own_events);
+    let checkpoint =
+        (next != *progress).then(|| (source.clone(), serde_json::to_string(&next).expect("progress serializes")));
+
+    match shared.ctx.store.write(WriteBatch { raw, events, counts, checkpoint }).await {
         Ok(result) => {
-            *positions = next_positions;
+            *progress = next;
             tracing::info!(
                 %source,
-                "received {received} item(s): {} new event(s), {} already stored, {allowed} allowed request(s) ({counted} new, counted only){}",
+                "received {received} item(s): {} new event(s), {} already stored, {allowed} allowed request(s) ({counted} new, counted only){}{}",
                 result.inserted,
                 result.duplicates,
-                if gap_count > 0 { format!(" ({gap_count} stream gap event(s) included)") } else { String::new() },
+                if over_cap > 0 { format!(", {over_cap} denied request(s) over the hourly cap") } else { String::new() },
+                if gaps > 0 { format!(" ({gaps} stream gap event(s) included)") } else { String::new() },
             );
             (StatusCode::OK, "ok\n")
         }
@@ -190,12 +240,39 @@ async fn receive(State(shared): State<Arc<Shared>>, headers: HeaderMap, body: By
     }
 }
 
+/// Names for the IDs in a batch. Without them events carry IDs only.
+async fn lookup_names(config: &PangolinWebhookSource, items: &[StreamItem]) -> Names {
+    let ids = ids(items);
+    let Some(db) = PangolinDb::from_config(&config.db_path, &config.db_socket).filter(|_| !ids.is_empty()) else {
+        return Names::default();
+    };
+    db.names(ids).await.unwrap_or_else(|e| {
+        tracing::warn!(source = %config.id, "Pangolin database unavailable, events carry IDs only: {e}");
+        Names::default()
+    })
+}
+
+/// The IDs in a batch that [`Mapper`] may want names for
+fn ids(items: &[StreamItem]) -> Ids {
+    let mut ids = Ids::default();
+    for d in items.iter().map(|item| &item.data) {
+        ids.resources.extend(int(d, "resourceId"));
+        ids.site_resources.extend(int(d, "siteResourceId"));
+        ids.clients.extend(int(d, "clientId"));
+        ids.users.extend(str_(d, "userId").map(str::to_owned));
+        if str_(d, "actor").is_none() {
+            ids.users.extend(str_(d, "actorId").map(str::to_owned));
+        }
+    }
+    ids
+}
+
 fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
     a.len() == b.len() && a.iter().zip(b).fold(0u8, |acc, (x, y)| acc | (x ^ y)) == 0
 }
 
 /// One element of Pangolin's stream: `{event, timestamp, data}`
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct StreamItem {
     /// Log type: `access`, `connection`, `action`, `request`, `aiSession`, ...
     pub event: String,
@@ -205,6 +282,9 @@ pub struct StreamItem {
     /// The raw audit-log row
     #[serde(default)]
     pub data: Map<String, Value>,
+    /// Anything else in the element
+    #[serde(flatten)]
+    pub rest: Map<String, Value>,
 }
 
 /// A body is a JSON array of items, a single item, or NDJSON. Elements that aren't items are
@@ -234,7 +314,7 @@ pub fn parse_body(body: &[u8]) -> Result<Vec<StreamItem>, String> {
 pub struct Mapper<'a> {
     pub host: &'a str,
     pub source: &'a str,
-    pub names: &'a dyn Names,
+    pub names: &'a Names,
     pub raw: Option<RawRef>,
     pub recv: DateTime<Utc>,
 }
@@ -296,7 +376,7 @@ impl Mapper<'_> {
                 e
             }
             "request" => {
-                if truthy(d.get("action")) {
+                if is_allowed_request(item) {
                     return None;
                 }
                 let mut e = self.base(item, Category::Security, "request.denied");
@@ -356,14 +436,14 @@ impl Mapper<'_> {
     /// The row's public or private resource as a target entity
     fn resource(&self, d: &Map<String, Value>, attrs: &mut Map<String, Value>) -> Option<Entity> {
         if let Some(id) = int(d, "resourceId") {
-            let found = self.names.resource(id);
-            if let Some(domain) = found.as_ref().and_then(|(_, domain)| domain.clone()) {
+            let found = self.names.resources.get(&id);
+            if let Some(domain) = found.and_then(|r| r.domain.clone()) {
                 attrs.insert("resource_domain".into(), domain.into());
             }
             return Some(Entity {
                 kind: "resource".into(),
                 id: Some(id.to_string()),
-                name: found.map(|(name, _)| name),
+                name: found.map(|r| r.name.clone()),
             });
         }
         int(d, "siteResourceId").map(|id| Entity {
@@ -375,7 +455,7 @@ impl Mapper<'_> {
 }
 
 /// Who did it: an API key, a user, or nobody (anonymous)
-fn actor(d: &Map<String, Value>, names: &dyn Names) -> Option<Entity> {
+fn actor(d: &Map<String, Value>, names: &Names) -> Option<Entity> {
     let id = str_(d, "actorId");
     let name = str_(d, "actor");
     if str_(d, "actorType") == Some("apiKey") {
@@ -438,6 +518,94 @@ fn copy(d: &Map<String, Value>, attrs: &mut Map<String, Value>, keys: &[(&str, &
     }
 }
 
+fn is_allowed_request(item: &StreamItem) -> bool {
+    item.event == "request" && truthy(item.data.get("action"))
+}
+
+fn is_denied_request(item: &StreamItem) -> bool {
+    item.event == "request" && !truthy(item.data.get("action"))
+}
+
+/// The row's key in [`Positions`]
+fn position_key(item: &StreamItem) -> String {
+    format!("{}/{}", str_(&item.data, "orgId").unwrap_or(""), item.event)
+}
+
+/// Whether the row was part of an earlier batch. A row without an ID can't be told apart and
+/// counts as new.
+fn is_known(item: &StreamItem, positions: &Positions) -> bool {
+    match (int(&item.data, "id"), positions.get(&position_key(item))) {
+        (Some(id), Some(&last)) => id <= last,
+        _ => false,
+    }
+}
+
+/// What [`cap_denied`] did with the rows over the cap
+#[derive(Default)]
+struct Capped {
+    counts: Vec<Count>,
+    /// One `request.flood` per hour over the cap. Repeated with every batch, stored once.
+    flood: Vec<Event>,
+}
+
+/// Keep at most `max` denied requests per hour (by when they happened) in `items`. The rest are
+/// removed and counted, unless they're a redelivery. `stored` is how many were kept per hour; an
+/// hour that's full has already stored or counted every row seen before.
+fn cap_denied(
+    host: &str,
+    source: &str,
+    items: &mut Vec<StreamItem>,
+    positions: &Positions,
+    stored: &mut BTreeMap<i64, u32>,
+    max: u32,
+    recv: DateTime<Utc>,
+) -> Capped {
+    let mut capped = Capped::default();
+    items.retain(|item| {
+        if !is_denied_request(item) {
+            return true;
+        }
+        let ts = row_time(item).unwrap_or(recv);
+        let hour = ts.timestamp().div_euclid(3600);
+        let known = is_known(item, positions);
+        let n = stored.get(&hour).copied().unwrap_or(0);
+        if n < max {
+            if !known {
+                stored.insert(hour, n + 1);
+            }
+            return true;
+        }
+        if !known {
+            capped.counts.push(Count {
+                ts,
+                host: host.into(),
+                source: source.into(),
+                category: Category::Security,
+                action: "request.denied".into(),
+                outcome: Outcome::Failure,
+                severity: Severity::Info,
+                n: 1,
+            });
+            let fingerprint = format!("{host}/{source}/flood/{hour}");
+            if !capped.flood.iter().any(|e| e.fingerprint.as_deref() == Some(&fingerprint)) {
+                let mut e = Event::new(host, source, Category::Security, "request.flood");
+                e.ts = ts;
+                e.recv = recv;
+                e.outcome = Outcome::Failure;
+                e.severity = Severity::Warn;
+                e.fingerprint = Some(fingerprint);
+                e.attrs.insert("max_per_hour".into(), max.into());
+                capped.flood.push(e);
+            }
+        }
+        false
+    });
+    while stored.len() > DENIED_HOURS {
+        stored.pop_first();
+    }
+    capped
+}
+
 /// Rollup counts for the allowed requests in a batch that are past `positions` (the positions
 /// before this batch), so rows already counted in an earlier delivery are skipped. Rows without an
 /// ID can't be told apart and are always counted.
@@ -449,14 +617,7 @@ fn allowed_requests(
     recv: DateTime<Utc>,
 ) -> Vec<Count> {
     rows.iter()
-        .filter(|item| item.event == "request" && truthy(item.data.get("action")))
-        .filter(|item| {
-            let key = format!("{}/{}", str_(&item.data, "orgId").unwrap_or(""), item.event);
-            match (int(&item.data, "id"), positions.get(&key)) {
-                (Some(id), Some(&last)) => id > last,
-                _ => true,
-            }
-        })
+        .filter(|item| is_allowed_request(item) && !is_known(item, positions))
         .map(|item| Count {
             ts: row_time(item).unwrap_or(recv),
             host: host.into(),
@@ -476,8 +637,7 @@ fn track_rows(host: &str, source: &str, rows: &[StreamItem], state: &mut Positio
     let mut batch: BTreeMap<String, (i64, i64)> = BTreeMap::new();
     for item in rows {
         let Some(id) = int(&item.data, "id") else { continue };
-        let key = format!("{}/{}", str_(&item.data, "orgId").unwrap_or(""), item.event);
-        let range = batch.entry(key).or_insert((id, id));
+        let range = batch.entry(position_key(item)).or_insert((id, id));
         range.0 = range.0.min(id);
         range.1 = range.1.max(id);
     }
@@ -528,7 +688,7 @@ mod tests {
         parse_body(SAMPLE.as_bytes()).unwrap()
     }
 
-    fn map_all(names: &dyn Names) -> Vec<Event> {
+    fn map_all(names: &Names) -> Vec<Event> {
         let mapper = Mapper { host: "vps-a", source: "pangolin", names, raw: None, recv: Utc::now() };
         items().iter().filter_map(|i| mapper.map(i)).collect()
     }
@@ -548,7 +708,7 @@ mod tests {
 
     #[test]
     fn maps_each_log_type() {
-        let events = map_all(&NoNames);
+        let events = map_all(&Names::default());
         // The allowed request is dropped
         assert_eq!(events.len(), 5);
         let by_action = |a: &str| events.iter().find(|e| e.action == a).unwrap_or_else(|| panic!("no {a}"));
@@ -584,12 +744,12 @@ mod tests {
         assert_eq!(request.attrs["path"], "/wp-login.php");
     }
 
-    #[test]
-    fn looks_up_names() {
+    #[tokio::test]
+    async fn looks_up_names() {
         let dir = tempfile::tempdir().unwrap();
         let db = dir.path().join("db.sqlite");
         drop(testdb::create(&db));
-        let names = DbNames(open_db(&db).unwrap());
+        let names = PangolinDb::File(db).names(ids(&items())).await.unwrap();
         let events = map_all(&names);
 
         let allowed = events.iter().find(|e| e.action == "access" && e.outcome == Outcome::Success).unwrap();
@@ -607,7 +767,8 @@ mod tests {
     fn unknown_log_types_are_kept_whole() {
         let item =
             parse_body(br#"{"event":"aiSession","timestamp":"2026-01-01T00:00:00Z","data":{"id":5,"x":1}}"#).unwrap();
-        let mapper = Mapper { host: "vps-a", source: "pangolin", names: &NoNames, raw: None, recv: Utc::now() };
+        let mapper =
+            Mapper { host: "vps-a", source: "pangolin", names: &Names::default(), raw: None, recv: Utc::now() };
         let e = mapper.map(&item[0]).unwrap();
         assert_eq!(e.category, Category::Other("pangolin".into()));
         assert_eq!(e.action, "aiSession");
@@ -638,20 +799,31 @@ mod tests {
     }
 
     async fn server(dir: &std::path::Path, detect_gaps: bool) -> (Router, Store) {
+        server_with(dir, |c| c.detect_gaps = detect_gaps).await
+    }
+
+    /// A server resuming from the checkpoint in `dir`, if any
+    async fn server_with(dir: &std::path::Path, edit: impl FnOnce(&mut PangolinWebhookSource)) -> (Router, Store) {
         let token = dir.join("token");
         std::fs::write(&token, "s3cret\n").unwrap();
-        let config = PangolinWebhookSource {
+        let mut config = PangolinWebhookSource {
             id: "pangolin".into(),
             listen: "127.0.0.1:0".parse().unwrap(),
             token_file: token,
             db_path: None,
-            detect_gaps,
+            db_socket: None,
+            detect_gaps: true,
+            max_denied_per_hour: 1000,
         };
+        edit(&mut config);
         let store = Store::open(dir.join("events.db")).unwrap();
         let ctx = SourceContext { host: "vps-a".into(), store: store.clone(), shutdown: CancellationToken::new() };
         let webhook = Arc::new(PangolinWebhook::new(config).unwrap());
-        let shared = Arc::new(Shared { webhook, ctx, positions: Mutex::new(Positions::new()) });
-        (router(shared), store)
+        let progress = match store.checkpoint("pangolin").await.unwrap() {
+            Some(text) => Progress::parse(&text).unwrap(),
+            None => Progress::default(),
+        };
+        (router(Arc::new(Shared::new(webhook, ctx, progress))), store)
     }
 
     fn post(token: &str, body: &str) -> Request<Body> {
@@ -689,6 +861,119 @@ mod tests {
         assert_eq!(app.clone().oneshot(no_auth).await.unwrap().status(), StatusCode::UNAUTHORIZED);
         assert_eq!(app.oneshot(post("s3cret", "{oops")).await.unwrap().status(), StatusCode::BAD_REQUEST);
         assert!(store.events(EventQuery::default()).await.unwrap().events.is_empty());
+    }
+
+    #[tokio::test]
+    async fn checks_the_token_before_reading_the_body() {
+        let dir = tempfile::tempdir().unwrap();
+        let (app, _store) = server(dir.path(), true).await;
+        // A body that never arrives and fails the test if polled
+        let body = || {
+            Body::from_stream(futures_util::stream::once(async {
+                panic!("body was read") as Result<Vec<u8>, std::io::Error>
+            }))
+        };
+        let req = Request::post("/").header(header::AUTHORIZATION, "Bearer wrong").body(body()).unwrap();
+        assert_eq!(app.clone().oneshot(req).await.unwrap().status(), StatusCode::UNAUTHORIZED);
+
+        let huge = "x".repeat(MAX_BODY + 1);
+        assert_eq!(app.oneshot(post("s3cret", &huge)).await.unwrap().status(), StatusCode::PAYLOAD_TOO_LARGE);
+    }
+
+    #[tokio::test]
+    async fn stores_no_credentials_and_only_rows_kept_as_events() {
+        let dir = tempfile::tempdir().unwrap();
+        let (app, store) = server(dir.path(), true).await;
+        let row = |event: &str, id: i64, extra: Value| {
+            let mut data = json!({"id": id, "orgId": "org-1"});
+            data.as_object_mut().unwrap().extend(extra.as_object().unwrap().clone());
+            json!({"event": event, "data": data, "token": "s3cr3t-a"})
+        };
+        let batch = json!([
+            row(
+                "request",
+                1,
+                json!({"action": 0, "path": "/x", "query": "t=s3cr3t-b", "headers": "{\"cookie\":\"s3cr3t-c\"}",
+                "originalRequestURL": "https://cloud.example.com/x?t=s3cr3t-d", "metadata": "{\"password\":\"s3cr3t-e\"}"})
+            ),
+            row("request", 2, json!({"action": 1, "path": "/private-page"})),
+            row("aiSession", 3, json!({"api_key": "s3cr3t-f", "model": "m"})),
+        ]);
+        assert_eq!(app.oneshot(post("s3cret", &batch.to_string())).await.unwrap().status(), StatusCode::OK);
+
+        let events = store.events(EventQuery::default()).await.unwrap().events;
+        assert_eq!(events.len(), 2);
+        for e in events {
+            let oversight_store::Lookup::Found(detail) = store.event(&e.id.to_string()).await.unwrap() else {
+                panic!("stored")
+            };
+            let all = serde_json::to_string(&detail).unwrap();
+            assert!(!all.contains("s3cr3t"), "{all}");
+            assert!(all.contains("[redacted]"));
+            assert!(!all.contains("/private-page"), "allowed requests aren't in the stored payload");
+        }
+        let found = store.events(EventQuery { q: Some("s3cr3t".into()), ..Default::default() }).await.unwrap();
+        assert!(found.events.is_empty(), "not searchable either");
+    }
+
+    #[tokio::test]
+    async fn caps_denied_requests_per_hour() {
+        let dir = tempfile::tempdir().unwrap();
+        let cap = |c: &mut PangolinWebhookSource| c.max_denied_per_hour = 5;
+        let batch = |ids: std::ops::Range<i64>, ts: i64| {
+            let rows: Vec<Value> = ids
+                .map(|id| json!({"event": "request", "data": {"id": id, "orgId": "org-1", "action": 0, "timestamp": ts}}))
+                .collect();
+            json!(rows).to_string()
+        };
+        let hour = 1_790_002_800;
+        let check = async |store: &Store, stored: usize, total: u64, floods: usize| {
+            let events = store.events(EventQuery { limit: Some(1000), ..Default::default() }).await.unwrap().events;
+            let n = |action: &str| events.iter().filter(|e| e.action == action).count();
+            assert_eq!((n("request.denied"), n("request.flood")), (stored, floods));
+            let q = oversight_core::api::StatsQuery {
+                filter: oversight_core::api::EventFilter {
+                    action: Some("request.denied".into()),
+                    since: DateTime::from_timestamp(hour - 7200, 0),
+                    until: DateTime::from_timestamp(hour + 7200, 0),
+                    ..Default::default()
+                },
+                bucket: Some(oversight_core::api::Bucket::Hour),
+                ..Default::default()
+            };
+            assert_eq!(store.stats(q).await.unwrap().total, total, "every request is counted once");
+        };
+
+        let (app, store) = server_with(dir.path(), cap).await;
+        let send = async |app: &Router, body: String| {
+            assert_eq!(app.clone().oneshot(post("s3cret", &body)).await.unwrap().status(), StatusCode::OK);
+        };
+        send(&app, batch(1..5, hour)).await;
+        check(&store, 4, 4, 0).await;
+        send(&app, batch(5..11, hour + 60)).await;
+        check(&store, 5, 10, 1).await;
+        send(&app, batch(11..21, hour + 120)).await;
+        check(&store, 5, 20, 1).await;
+        // Redelivered: neither stored nor counted again, also after a restart
+        send(&app, batch(1..21, hour)).await;
+        check(&store, 5, 20, 1).await;
+        drop((app, store));
+        let (app, store) = server_with(dir.path(), cap).await;
+        send(&app, batch(1..21, hour)).await;
+        check(&store, 5, 20, 1).await;
+        // The next hour starts over
+        send(&app, batch(21..24, hour + 3600)).await;
+        check(&store, 8, 23, 1).await;
+    }
+
+    #[test]
+    fn reads_checkpoints_from_before_the_cap() {
+        let p = Progress::parse(r#"{"org-1/access":102,"org-1/request":2002}"#).unwrap();
+        assert_eq!(p.rows["org-1/request"], 2002);
+        assert!(p.denied.is_empty());
+        assert_eq!(Progress::parse(&serde_json::to_string(&p).unwrap()).unwrap(), p);
+        assert_eq!(Progress::parse("{}").unwrap(), Progress::default());
+        assert!(Progress::parse("nope").is_err());
     }
 
     #[tokio::test]
@@ -763,7 +1048,9 @@ mod tests {
             listen: "127.0.0.1:0".parse().unwrap(),
             token_file: token,
             db_path: None,
+            db_socket: None,
             detect_gaps: true,
+            max_denied_per_hour: 1000,
         };
         assert!(PangolinWebhook::new(config).is_err());
     }

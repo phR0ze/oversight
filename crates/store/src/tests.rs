@@ -516,3 +516,77 @@ fn reopening_keeps_data_and_rejects_newer_schema() {
     Connection::open(&path).unwrap().pragma_update(None, "user_version", 99).unwrap();
     assert!(matches!(Store::open(&path), Err(StoreError::SchemaVersion { found: 99, .. })));
 }
+
+#[tokio::test]
+async fn files_are_private() {
+    use std::os::unix::fs::PermissionsExt;
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("events.db");
+    // Left world-readable by an earlier version
+    std::fs::write(&path, "").unwrap();
+    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o644)).unwrap();
+    let store = Store::open(&path).unwrap();
+    store
+        .write(WriteBatch { events: vec![Event::new("h", "s", Category::Auth, "a")], ..Default::default() })
+        .await
+        .unwrap();
+    for file in ["events.db", "events.db-wal", "events.db-shm"] {
+        let mode = std::fs::metadata(dir.path().join(file)).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o600, "{file}");
+    }
+}
+
+#[tokio::test]
+async fn trim_deletes_the_least_important_data_first() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = Store::open(dir.path().join("events.db")).unwrap();
+    let start = Utc::now() - chrono::Duration::days(1);
+    let mut n = 0u32;
+    for chunk in 0..16 {
+        let mut events = Vec::new();
+        for i in 0..250u32 {
+            let mut e = Event::new("h", "s", Category::Auth, "a");
+            e.ts = start + chrono::Duration::seconds(i64::from(n));
+            n += 1;
+            e.severity = if i % 10 == 0 { Severity::Warn } else { Severity::Info };
+            e.attrs.insert("text".into(), format!("{:x}", scramble(n)).repeat(12).into());
+            events.push(e);
+        }
+        let body: Vec<u8> = (0..20_000u32).map(|i| scramble(i.wrapping_mul(31) ^ chunk) as u8).collect();
+        let raw = NewRaw::new("s", "text/plain", body);
+        store.write(WriteBatch { raw: Some(raw), events, ..Default::default() }).await.unwrap();
+    }
+    let full = store.size().await.unwrap();
+    assert_eq!(store.trim(full).await.unwrap(), Trimmed::default(), "at the limit");
+
+    let first = store.trim(full - 4096).await.unwrap();
+    assert_eq!(first.raw, 16, "payloads go first");
+    assert!(store.size().await.unwrap() < full);
+
+    let limit = full / 2;
+    let t = store.trim(limit).await.unwrap();
+    assert!(t.events > 0 && t.raw == 0, "{t:?}");
+    assert!(store.size().await.unwrap() <= limit / 10 * 9);
+    let count = async |severity: Severity| {
+        let filter = EventFilter { severity: Some(severity), ..Default::default() };
+        store.events_after(0, filter, 10_000).await.unwrap().len()
+    };
+    assert_eq!(count(Severity::Warn).await, 400, "warnings outlive info events");
+    let left = count(Severity::Debug).await;
+    assert_eq!(left, 4000 - first.events - t.events);
+    // The newest are the ones left
+    let newest = store.events(EventQuery { limit: Some(1), ..Default::default() }).await.unwrap().events;
+    assert_eq!(newest[0].ts.timestamp(), start.timestamp() + 3999);
+
+    // Too small for anything: everything goes, and it ends
+    store.trim(1).await.unwrap();
+    assert_eq!(count(Severity::Debug).await, 0);
+}
+
+/// A cheap scrambler, so test data doesn't compress or deduplicate
+fn scramble(n: u32) -> u64 {
+    let mut x = u64::from(n).wrapping_add(0x9e37_79b9_7f4a_7c15);
+    x = (x ^ (x >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+    x = (x ^ (x >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+    x ^ (x >> 31)
+}

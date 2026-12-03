@@ -173,7 +173,7 @@ async fn stats_checks_and_manifest() {
 
     let manifest = c.manifest().await.unwrap();
     let ids: Vec<_> = manifest[0].checks.iter().map(|c| c.id.as_str()).collect();
-    assert_eq!(ids, ["source.pangolin", "stream.pangolin"]);
+    assert_eq!(ids, ["source.pangolin", "stream.pangolin", "store.size", "disk.data"]);
 
     // The source turns ok once it has been running for a moment
     let mut status = CheckStatus::Unknown;
@@ -188,7 +188,12 @@ async fn stats_checks_and_manifest() {
     }
     assert_eq!(status, CheckStatus::Ok);
     let checks = c.checks().await.unwrap();
-    assert_eq!(checks[0].checks.iter().find(|c| c.id == "stream.pangolin").unwrap().status, CheckStatus::Ok);
+    for id in ["stream.pangolin", "store.size"] {
+        assert_eq!(checks[0].checks.iter().find(|c| c.id == id).unwrap().status, CheckStatus::Ok, "{id}");
+    }
+    // How full this machine's disk is isn't the test's business, but it must be readable
+    let disk = checks[0].checks.iter().find(|c| c.id == "disk.data").unwrap();
+    assert_ne!(disk.status, CheckStatus::Unknown, "{disk:?}");
 
     // A query the store can't answer is the caller's mistake, not the agent's
     let bad = c.events(&EventQuery { q: Some("ab".into()), ..Default::default() }).await;

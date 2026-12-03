@@ -32,13 +32,17 @@ just cli status             # overview
 just clean-dev              # delete the local agent's data
 ```
 
-`just send <file>` posts any other batch. `just check` runs the format check, lints and tests.
+`just send <file>` posts any other batch. `just check` runs the format check, lints and tests,
+`just audit` checks the dependencies for known vulnerabilities, and `just vm-test` tests the NixOS
+module's sandboxing in a VM.
 
 ## Deploy with NixOS
 
 The flake provides `packages.default` (the `oversight` binary) and `nixosModules.default`
 (`services.oversight`). See the comment at the top of [nix/module.nix](nix/module.nix) for an
-example. The module validates the generated config at build time. On the host, members of the
+example. The module validates the generated config at build time. The agent runs as its own user
+without privileges; secrets and Pangolin's database are handed to it, see
+[Security](docs/design.md#security). On the host, members of the
 `oversight` group can run `oversight status`, `events`, `show <id>`, `stats` and `checks` directly.
 
 For Pangolin, add an **HTTP Webhook** destination under *Logs & Analytics → Event Streaming*

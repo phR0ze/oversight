@@ -68,6 +68,18 @@ enum Command {
         out: Output,
     },
 
+    /// Answer the agent's lookups in Pangolin's database, so the agent needs no access to it
+    PangolinDb {
+        /// Pangolin's SQLite database, opened read-only
+        #[arg(long)]
+        db: PathBuf,
+
+        /// Socket to create and listen on. Without it, standard input must be a listening socket,
+        /// as systemd passes with `StandardInput=socket`.
+        #[arg(long)]
+        socket: Option<PathBuf>,
+    },
+
     /// Work with the agent's config file
     #[command(subcommand)]
     Config(ConfigCommand),
@@ -228,7 +240,7 @@ async fn main() -> ExitCode {
     match run(Cli::parse()).await {
         Ok(code) => code,
         Err(e) => {
-            eprintln!("error: {e:#}");
+            eprintln!("error: {}", output::printable_lines(&format!("{e:#}")));
             ExitCode::FAILURE
         }
     }
@@ -244,10 +256,14 @@ async fn run(cli: Cli) -> anyhow::Result<ExitCode> {
             tokio::spawn(stop_on_signal(shutdown.clone()));
             oversight_agent::run(config, shutdown).await?;
         }
+        Command::PangolinDb { db, socket } => {
+            init_logging();
+            return pangolin_db(&db, socket.as_deref());
+        }
         Command::Status { out } => {
             let status = out.client().status().await?;
             if out.json {
-                println!("{}", serde_json::to_string_pretty(&status)?);
+                println!("{}", output::json_pretty(&status)?);
             } else {
                 print!("{}", output::status(&status));
             }
@@ -267,16 +283,16 @@ async fn run(cli: Cli) -> anyhow::Result<ExitCode> {
                 print!("{}", output::events_table(&page.events));
             }
             if let Some(cursor) = page.next_cursor {
-                eprintln!("more events: add --page {cursor}");
+                eprintln!("more events: add --page {}", output::printable(&cursor));
             }
         }
         Command::Show { id, raw, out } => {
             let detail = out.client().event(&id).await?;
             if out.json {
-                println!("{}", serde_json::to_string_pretty(&detail)?);
+                println!("{}", output::json_pretty(&detail)?);
             } else if raw {
                 let raw = detail.raw.context("this event has no stored payload")?;
-                println!("{}", output::pretty_body(&raw.body));
+                print_raw(&raw.body)?;
             } else {
                 print!("{}", output::event_detail(&detail));
             }
@@ -292,7 +308,7 @@ async fn run(cli: Cli) -> anyhow::Result<ExitCode> {
             };
             let stats = args.out.client().stats(&query).await?;
             if args.out.json {
-                println!("{}", serde_json::to_string_pretty(&stats)?);
+                println!("{}", output::json_pretty(&stats)?);
             } else {
                 print!("{}", output::stats(&stats));
             }
@@ -305,7 +321,7 @@ async fn run(cli: Cli) -> anyhow::Result<ExitCode> {
                 }
             }
             if out.json {
-                println!("{}", serde_json::to_string_pretty(&hosts)?);
+                println!("{}", output::json_pretty(&hosts)?);
             } else {
                 print!("{}", output::checks(&hosts));
             }
@@ -330,6 +346,24 @@ async fn run(cli: Cli) -> anyhow::Result<ExitCode> {
     Ok(ExitCode::SUCCESS)
 }
 
+fn pangolin_db(db_path: &std::path::Path, socket: Option<&std::path::Path>) -> anyhow::Result<ExitCode> {
+    use std::os::fd::AsFd;
+    use std::os::unix::fs::PermissionsExt;
+    use std::os::unix::net::UnixListener;
+
+    let listener = match socket {
+        Some(path) => {
+            let listener = UnixListener::bind(path).with_context(|| format!("binding {}", path.display()))?;
+            std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600))?;
+            listener
+        }
+        None => UnixListener::from(std::io::stdin().as_fd().try_clone_to_owned()?),
+    };
+    use oversight_sources::pangolin::db;
+    db::serve(listener, db_path, db::MIN_UPTIME).context("serving Pangolin database lookups")?;
+    Ok(ExitCode::SUCCESS)
+}
+
 /// `events -f`: the latest few events, oldest first, then new ones as they're committed. Reconnects
 /// after the agent restarts, resuming after the last event seen, so nothing is skipped.
 async fn follow(args: EventsArgs) -> anyhow::Result<()> {
@@ -338,7 +372,7 @@ async fn follow(args: EventsArgs) -> anyhow::Result<()> {
     let filter = EventFilter { ip: args.ip, actor: args.actor, target: args.target, ..args.filters.filter() };
     let print = |e: &Event| -> anyhow::Result<()> {
         if args.out.json {
-            println!("{}", serde_json::to_string(e)?);
+            println!("{}", output::json_line(e)?);
         } else {
             println!("{}", output::event_line(e));
         }
@@ -364,7 +398,7 @@ async fn follow(args: EventsArgs) -> anyhow::Result<()> {
                             print(&e.event)?;
                         }
                         Err(e) => {
-                            eprintln!("stream interrupted: {e}");
+                            eprintln!("stream interrupted: {}", output::printable(&e.to_string()));
                             break;
                         }
                     }
@@ -372,16 +406,29 @@ async fn follow(args: EventsArgs) -> anyhow::Result<()> {
                 eprintln!("lost the connection to the agent, reconnecting");
             }
             Err(e @ ClientError::Rejected(_)) => return Err(e.into()),
-            Err(e) => eprintln!("{e}; retrying in {}s", retry.as_secs()),
+            Err(e) => eprintln!("{}; retrying in {}s", output::printable(&e.to_string()), retry.as_secs()),
         }
         tokio::time::sleep(retry).await;
         retry = (retry * 2).min(MAX_RETRY);
     }
 }
 
+/// Print a payload: exactly as stored when it goes to a file or another program, made readable and
+/// safe for a terminal otherwise
+fn print_raw(body: &str) -> anyhow::Result<()> {
+    use std::io::{IsTerminal, Write};
+    let mut out = std::io::stdout();
+    if out.is_terminal() {
+        writeln!(out, "{}", output::pretty_body(body))?;
+    } else {
+        out.write_all(body.as_bytes())?;
+    }
+    Ok(())
+}
+
 fn print_json_lines(events: &[Event]) -> anyhow::Result<()> {
     for e in events {
-        println!("{}", serde_json::to_string(e)?);
+        println!("{}", output::json_line(e)?);
     }
     Ok(())
 }

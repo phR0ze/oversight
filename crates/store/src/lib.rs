@@ -14,7 +14,9 @@
 //! - **Rollups.** Per-minute and per-hour counts, updated in the same transaction as the events.
 //! - **Full-text search** through a trigram FTS5 index.
 //! - **Readers** open their own read-only connections, so queries never wait for the writer.
-//! - **Retention** deletes in chunks through the writer, see [`Store::prune`].
+//! - **Retention** deletes in chunks through the writer, see [`Store::prune`], and
+//!   [`Store::trim`] keeps the database under a size limit.
+//! - **Private files.** The database and its WAL are only accessible to their owner.
 
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -135,6 +137,13 @@ pub struct Pruned {
     pub rollups: usize,
 }
 
+/// Rows deleted by [`Store::trim`]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct Trimmed {
+    pub raw: usize,
+    pub events: usize,
+}
+
 /// Result of looking an event up by ID or ID prefix
 #[derive(Debug, Clone, PartialEq)]
 pub enum Lookup {
@@ -156,6 +165,7 @@ impl Store {
     /// Open (creating or migrating if needed) the database at `path` and start its writer thread
     pub fn open(path: impl AsRef<Path>) -> Result<Self> {
         let path = path.as_ref().to_path_buf();
+        make_private(&path).map_err(|e| StoreError::Task(format!("setting permissions of {}: {e}", path.display())))?;
         let mut conn = Connection::open(&path)?;
         conn.busy_timeout(std::time::Duration::from_secs(5))?;
         // Takes effect only on a new, empty database (and before WAL mode writes its header); an
@@ -209,10 +219,41 @@ impl Store {
                 break;
             }
         }
+        self.vacuum().await?;
+        Ok(total)
+    }
+
+    /// Bytes of data in the database, not counting free pages
+    pub async fn size(&self) -> Result<u64> {
+        self.read(writer::used_bytes).await
+    }
+
+    /// If the database holds more than `max` bytes, delete the oldest data until it's 10% below
+    /// that: raw payloads first, then events up to `info`, then any. Counts in the rollups stay.
+    pub async fn trim(&self, max: u64) -> Result<Trimmed> {
+        let mut total = Trimmed::default();
+        if self.size().await? <= max {
+            return Ok(total);
+        }
+        let target = max / 10 * 9;
+        loop {
+            let (reply, rx) = oneshot::channel();
+            self.send(writer::Job::Trim { reply }).await?;
+            let step = rx.await.map_err(|_| StoreError::WriterGone)??;
+            total.raw += step.raw;
+            total.events += step.events;
+            if step == Trimmed::default() || self.size().await? <= target {
+                break;
+            }
+        }
+        self.vacuum().await?;
+        Ok(total)
+    }
+
+    async fn vacuum(&self) -> Result<()> {
         let (reply, rx) = oneshot::channel();
         self.send(writer::Job::Vacuum { reply }).await?;
-        rx.await.map_err(|_| StoreError::WriterGone)??;
-        Ok(total)
+        rx.await.map_err(|_| StoreError::WriterGone)?
     }
 
     async fn send(&self, job: writer::Job) -> Result<()> {
@@ -272,6 +313,22 @@ impl Store {
         .await
         .map_err(|e| StoreError::Task(e.to_string()))?
     }
+}
+
+/// Create the database file if needed and make it, with any WAL files left by an earlier run,
+/// accessible to its owner only. SQLite gives WAL files it creates the database's own mode.
+fn make_private(path: &Path) -> std::io::Result<()> {
+    use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+    std::fs::OpenOptions::new().append(true).create(true).mode(0o600).open(path)?;
+    for suffix in ["", "-wal", "-shm"] {
+        let mut file = path.as_os_str().to_owned();
+        file.push(suffix);
+        match std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o600)) {
+            Err(e) if e.kind() != std::io::ErrorKind::NotFound => return Err(e),
+            _ => {}
+        }
+    }
+    Ok(())
 }
 
 fn parse_event(data: &str) -> Result<Event> {

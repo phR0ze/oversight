@@ -19,6 +19,14 @@ check:
     {{ dev }} cargo clippy --workspace --all-targets -- -D warnings
     {{ dev }} cargo test --workspace
 
+# Check the dependencies for known vulnerabilities (downloads the RustSec advisories)
+audit:
+    {{ dev }} cargo audit
+
+# Test the NixOS module in a VM: sandboxing, permissions, redaction, upgrades (needs KVM)
+vm-test:
+    nix build -L --no-link {{ justfile_directory() }}#checks.$(nix eval --raw --impure --expr builtins.currentSystem).vm
+
 # Format the code
 fmt:
     {{ dev }} cargo fmt --all
@@ -36,6 +44,7 @@ token := "dev-token"
 run:
     #!/usr/bin/env bash
     set -euo pipefail
+    umask 077
     mkdir -p "{{data}}"
     printf '%s\n' "{{token}}" > "{{data}}/token"
     cat > "{{data}}/config.json" <<EOF

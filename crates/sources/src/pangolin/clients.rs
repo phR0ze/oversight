@@ -10,13 +10,14 @@ use std::collections::BTreeMap;
 use std::sync::Arc;
 use std::time::Duration;
 
+use anyhow::Context;
 use oversight_core::config::PangolinClientsSource;
 use oversight_core::event::{Category, Entity, Event, Outcome, Severity};
 use oversight_store::WriteBatch;
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 
-use super::open_db;
+use super::db::{DbError, PangolinDb};
 use crate::{BoxFuture, Source, SourceContext};
 
 pub struct PangolinClients {
@@ -50,6 +51,8 @@ impl Source for PangolinClients {
     fn run(self: Arc<Self>, ctx: SourceContext) -> BoxFuture<anyhow::Result<()>> {
         Box::pin(async move {
             let id = self.config.id.clone();
+            let db = PangolinDb::from_config(&self.config.db_path, &self.config.db_socket)
+                .context("no dbPath or dbSocket configured")?;
             let mut known: Option<Online> = match ctx.store.checkpoint(&id).await? {
                 Some(text) => serde_json::from_str(&text).ok(),
                 None => None,
@@ -64,24 +67,22 @@ impl Source for PangolinClients {
                     _ = interval.tick() => {}
                 }
 
-                let path = self.config.db_path.clone();
-                if !path.exists() {
-                    if !missing_logged {
-                        tracing::info!(source = %id, "Pangolin database {} doesn't exist yet", path.display());
-                        missing_logged = true;
-                    }
-                    continue;
-                }
-                missing_logged = false;
-
-                let now = match tokio::task::spawn_blocking(move || read_online(&path)).await? {
+                let now = match db.online().await {
                     Ok(now) => now,
+                    Err(DbError::Missing) => {
+                        if !missing_logged {
+                            tracing::info!(source = %id, "Pangolin's database doesn't exist yet");
+                            missing_logged = true;
+                        }
+                        continue;
+                    }
                     Err(e) => {
-                        // Most likely a Pangolin upgrade changed its schema: keep trying, loudly
+                        // Pangolin stopped, or an upgrade changed its schema: keep trying, loudly
                         tracing::warn!(source = %id, "reading Pangolin clients failed: {e}");
                         continue;
                     }
                 };
+                missing_logged = false;
                 if known.as_ref() == Some(&now) {
                     continue;
                 }
@@ -99,17 +100,6 @@ impl Source for PangolinClients {
             }
         })
     }
-}
-
-fn read_online(path: &std::path::Path) -> rusqlite::Result<Online> {
-    let conn = open_db(path)?;
-    let mut stmt = conn.prepare(
-        r#"SELECT c.clientId, c.name, c.userId, u.username
-           FROM clients c LEFT JOIN "user" u ON u.userId = c.userId
-           WHERE c.online = 1"#,
-    )?;
-    stmt.query_map([], |r| Ok((r.get(0)?, Client { name: r.get(1)?, user_id: r.get(2)?, username: r.get(3)? })))?
-        .collect()
 }
 
 /// Events for the clients that came online or went offline between `prev` and `now`
@@ -156,14 +146,15 @@ mod tests {
         assert!(diff("vps-a", "clients", &now, &now).is_empty());
     }
 
-    #[test]
-    fn reads_online_clients_with_their_users() {
+    #[tokio::test]
+    async fn reads_online_clients_with_their_users() {
         let dir = tempfile::tempdir().unwrap();
         let db = dir.path().join("db.sqlite");
         let conn = testdb::create(&db);
-        assert!(read_online(&db).unwrap().is_empty());
+        let source = PangolinDb::File(db);
+        assert!(source.online().await.unwrap().is_empty());
         conn.execute("UPDATE clients SET online = 1 WHERE clientId = 11", []).unwrap();
-        let online = read_online(&db).unwrap();
+        let online = source.online().await.unwrap();
         assert_eq!(online[&11].name.as_deref(), Some("alice-laptop"));
         assert_eq!(online[&11].username.as_deref(), Some("alice"));
     }
@@ -191,7 +182,8 @@ mod tests {
         let ctx = SourceContext { host: "vps-a".into(), store: store.clone(), shutdown: shutdown.clone() };
         let source = Arc::new(PangolinClients::new(PangolinClientsSource {
             id: "clients".into(),
-            db_path: db.clone(),
+            db_path: Some(db.clone()),
+            db_socket: None,
             interval_secs: 1,
         }));
         let task = tokio::spawn(source.run(ctx));

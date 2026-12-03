@@ -29,6 +29,8 @@
     # `nix flake check`: the package builds and the module produces a config the agent accepts
     checks = {
       package = self.packages.${system}.default;
+      # The services in a VM: sandboxing, permissions, redaction and an upgrade from 0.3
+      vm = pkgs.callPackage ./nix/test.nix { module = self.nixosModules.default; };
       module-config = (nixpkgs.lib.nixosSystem {
         inherit system;
         modules = [
@@ -79,6 +81,9 @@
         # Local testing
         curl                              # `just send`: post sample webhooks to a local agent
         sqlite                            # Inspect the agent's database
+
+        # Security
+        cargo-audit                       # `just audit`: known vulnerabilities in dependencies
       ];
 
       # Set the rust source path for rust-analyzer to be happy

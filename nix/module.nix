@@ -5,9 +5,14 @@
 # `oversight config schema` or crates/core/src/config.rs); the generated file is checked with
 # `oversight config validate` at build time, so a mistake fails the build instead of the service.
 #
-# The service runs as root to read its secrets (e.g. a webhook token from sops) and other
-# applications' databases, but is otherwise confined: a read-only system, no capabilities beyond
-# CAP_DAC_OVERRIDE, and write access only to its own state and `readWritePaths`.
+# The agent runs as its own user without any capabilities, in a read-only system, and can write
+# only to its own state. What else it needs is handed to it:
+# - Secrets: each source's `tokenFile` is read by systemd and passed on as a credential, so it can
+#   stay readable by root only.
+# - Pangolin's database: sources keep naming it with `dbPath`, but the agent has no access to it. A
+#   second service, `oversight-pangolin-db`, reads it and answers just the agent's lookups over a
+#   socket only the agent may use. It may read any file but sees only that database's directory,
+#   read-only, and has no network.
 #
 # Members of `group` can query the agent through its socket, e.g. `oversight events`.
 #
@@ -25,11 +30,9 @@
 #         dbPath = "/var/lib/pangolin/config/db/db.sqlite"; }
 #     ];
 #   };
-#   # Pangolin's database is in WAL mode: even a read-only reader needs its directory writable
-#   readWritePaths = [ "/var/lib/pangolin/config/db" ];
 # };
 # ```
-# Opening the webhook's port to the sender (e.g. only from the Pangolin container) is left to the
+# Webhooks must listen on a port from 1024 up, as the agent may not bind lower ones. Opening the webhook's port to the sender (e.g. only from the Pangolin container) is left to the
 # host's firewall configuration.
 #---------------------------------------------------------------------------------------------------
 { self }:
@@ -38,17 +41,76 @@ let
   cfg = config.services.oversight;
   json = pkgs.formats.json { };
 
-  # The settings written out and validated by the agent itself
+  dbSocket = "/run/oversight-pangolin-db/socket";
+  credentialDir = "/run/credentials/oversight.service";
+
+  sources = cfg.settings.sources;
+  dbPaths = lib.unique (lib.catAttrs "dbPath" sources);
+  dbPath = lib.head dbPaths;
+  withToken = lib.filter (s: s ? tokenFile) sources;
+
+  # What the agent gets instead of paths it can't read
+  confined = cfg.settings // {
+    sources = map (s:
+      removeAttrs s [ "dbPath" ]
+      // lib.optionalAttrs (s ? dbPath) { inherit dbSocket; }
+      // lib.optionalAttrs (s ? tokenFile) { tokenFile = "${credentialDir}/${s.id}.token"; }
+    ) sources;
+  };
+
+  # The settings written out and validated by the agent itself, both as given, so a mistake in a
+  # path is reported, and as the agent gets them
   configFile = pkgs.runCommand "oversight-config.json" {
     nativeBuildInputs = [ cfg.package ];
-    config = builtins.toJSON cfg.settings;
-    passAsFile = [ "config" ];
+    given = builtins.toJSON cfg.settings;
+    config = builtins.toJSON confined;
+    passAsFile = [ "given" "config" ];
   } ''
+    oversight config validate "$givenPath"
     cp "$configPath" "$out"
     oversight config validate "$out"
   '';
+
+  # Nothing but the mount points the database helper needs
+  emptyRoot = pkgs.runCommand "oversight-pangolin-db-root" { } ''
+    mkdir -p "$out"/{dev,etc,nix/store,proc,run,sys,tmp,var/tmp} "$out"${lib.escapeShellArg (dirOf dbPath)}
+  '';
+
+  # Confinement shared by both services
+  sandbox = {
+    UMask = "0077";
+    NoNewPrivileges = true;
+    ProtectSystem = "strict";
+    ProtectHome = true;
+    ProtectProc = "invisible";
+    ProcSubset = "pid";
+    ProtectHostname = true;
+    ProtectClock = true;
+    ProtectKernelTunables = true;
+    ProtectKernelModules = true;
+    ProtectKernelLogs = true;
+    ProtectControlGroups = true;
+    PrivateTmp = true;
+    PrivateDevices = true;
+    PrivateIPC = true;
+    RemoveIPC = true;
+    RestrictNamespaces = true;
+    RestrictRealtime = true;
+    RestrictSUIDSGID = true;
+    LockPersonality = true;
+    MemoryDenyWriteExecute = true;
+    KeyringMode = "private";
+    SystemCallArchitectures = "native";
+    SystemCallFilter = [ "@system-service" "~@privileged @resources" ];
+    SystemCallErrorNumber = "EPERM";
+  };
 in
 {
+  imports = [
+    (lib.mkRemovedOptionModule [ "services" "oversight" "readWritePaths" ]
+      "The agent no longer needs write access to Pangolin's database; remove it.")
+  ];
+
   options.services.oversight = {
     enable = lib.mkEnableOption "the oversight agent";
 
@@ -78,6 +140,11 @@ in
             default = config.networking.hostName;
             defaultText = lib.literalExpression "config.networking.hostName";
           };
+          sources = lib.mkOption {
+            description = "Event sources, see the example at the top of this file";
+            type = lib.types.listOf json.type;
+            default = [ ];
+          };
           role = lib.mkOption {
             description = "`hub` for publicly reachable hosts, `edge` for hosts behind NAT";
             type = lib.types.enum [ "hub" "edge" ];
@@ -103,17 +170,8 @@ in
       default = "oversight";
     };
 
-    readWritePaths = lib.mkOption {
-      description = ''
-        Extra paths the agent may write to, besides its own state. Needed for another
-        application's SQLite database in WAL mode, whose directory must be writable even to read it.
-      '';
-      type = lib.types.listOf lib.types.str;
-      default = [ ];
-    };
-
     configFile = lib.mkOption {
-      description = "The generated, validated config file";
+      description = "The generated, validated config file the agent runs with";
       type = lib.types.path;
       readOnly = true;
       default = configFile;
@@ -126,10 +184,17 @@ in
         message = "services.oversight.settings.dataDir: the module manages /var/lib/oversight as the service's StateDirectory; use the default"; }
       { assertion = cfg.settings.socket == "/run/oversight/oversight.sock";
         message = "services.oversight.settings.socket: the module manages /run/oversight as the service's RuntimeDirectory; use the default"; }
+      { assertion = lib.length dbPaths <= 1;
+        message = "services.oversight.settings.sources: every dbPath must name the same Pangolin database"; }
     ];
 
     environment.systemPackages = [ cfg.package ];
     users.groups.${cfg.group} = { };
+    users.users.oversight = {
+      description = "oversight agent";
+      isSystemUser = true;
+      group = cfg.group;
+    };
 
     # The CLI's default socket path matches, so `oversight events` needs no flags on the host
     systemd.services.oversight = {
@@ -137,37 +202,67 @@ in
       wantedBy = [ "multi-user.target" ];
       # Not in the boot path's way: webhooks bind with IP_FREEBIND, so the agent needs no network
       # to start, and sources retry on their own
-      serviceConfig = {
+      serviceConfig = sandbox // {
         ExecStart = "${cfg.package}/bin/oversight agent --config ${configFile}";
         Restart = "always";
         RestartSec = "5s";
+        User = "oversight";
         Group = cfg.group;
+        LoadCredential = map (s: "${s.id}.token:${s.tokenFile}") withToken;
+        # A state directory left by a version that ran as root is handed over to the user
         StateDirectory = "oversight";
         StateDirectoryMode = "0700";
         RuntimeDirectory = "oversight";
         RuntimeDirectoryMode = "0750";
 
-        ProtectSystem = "strict";
-        ReadWritePaths = cfg.readWritePaths;
-        CapabilityBoundingSet = [ "CAP_DAC_OVERRIDE" ];
-        NoNewPrivileges = true;
-        PrivateTmp = true;
-        PrivateDevices = true;
-        ProtectHome = true;
-        ProtectHostname = true;
-        ProtectClock = true;
-        ProtectKernelTunables = true;
-        ProtectKernelModules = true;
-        ProtectKernelLogs = true;
-        ProtectControlGroups = true;
-        RestrictAddressFamilies = [ "AF_INET" "AF_INET6" "AF_UNIX" "AF_NETLINK" ];
-        RestrictNamespaces = true;
-        RestrictRealtime = true;
-        RestrictSUIDSGID = true;
-        LockPersonality = true;
-        MemoryDenyWriteExecute = true;
-        SystemCallArchitectures = "native";
-        SystemCallFilter = [ "@system-service" ];
+        CapabilityBoundingSet = "";
+        PrivateUsers = true;
+        RestrictAddressFamilies = [ "AF_INET" "AF_INET6" "AF_UNIX" ];
+        # Pangolin's database may be readable by everyone
+        InaccessiblePaths = map (db: "-${dirOf db}") dbPaths;
+      };
+    };
+
+    systemd.sockets.oversight-pangolin-db = lib.mkIf (dbPaths != [ ]) {
+      description = "Pangolin database lookups for oversight";
+      wantedBy = [ "sockets.target" ];
+      listenStreams = [ dbSocket ];
+      socketConfig = {
+        SocketUser = "oversight";
+        SocketMode = "0600";
+        DirectoryMode = "0755";
+        # A helper that can't start is retried slowly, instead of the socket failing for good
+        PollLimitIntervalSec = "10s";
+        PollLimitBurst = 2;
+      };
+    };
+
+    # Started by the socket. While the database doesn't exist it exits now and then, and the next
+    # lookup starts it again with a fresh view of the directory.
+    systemd.services.oversight-pangolin-db = lib.mkIf (dbPaths != [ ]) {
+      description = "Pangolin database lookups for oversight";
+      requires = [ "oversight-pangolin-db.socket" ];
+      after = [ "oversight-pangolin-db.socket" ];
+      startLimitIntervalSec = 0;
+      serviceConfig = sandbox // {
+        ExecStart = "${cfg.package}/bin/oversight pangolin-db --db ${lib.escapeShellArg dbPath}";
+        StandardInput = "socket";
+        StandardOutput = "journal";
+        StandardError = "journal";
+        DynamicUser = true;
+
+        # Reads the database whoever owns it, but sees nothing else: an empty root with only the
+        # Nix store and the database's directory, read-only (checked by nix/test.nix)
+        AmbientCapabilities = [ "CAP_DAC_READ_SEARCH" ];
+        CapabilityBoundingSet = [ "CAP_DAC_READ_SEARCH" ];
+        # SQLite asks access(2), which otherwise ignores capabilities of users other than root
+        SecureBits = "no-setuid-fixup no-setuid-fixup-locked";
+        RootDirectory = emptyRoot;
+        MountAPIVFS = true;
+        BindLogSockets = false;
+        BindReadOnlyPaths = [ builtins.storeDir "-${dirOf dbPath}" ];
+        PrivateNetwork = true;
+        RestrictAddressFamilies = [ "AF_UNIX" ];
       };
     };
   };

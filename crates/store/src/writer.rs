@@ -11,7 +11,7 @@ use rusqlite::{CachedStatement, Connection, Transaction, params};
 use serde_json::Value;
 use tokio::sync::{broadcast, mpsc, oneshot};
 
-use crate::{Count, Cutoffs, Pruned, Result, StoreError, WriteBatch, WriteResult};
+use crate::{Count, Cutoffs, Pruned, Result, StoreError, Trimmed, WriteBatch, WriteResult};
 
 /// Most jobs committed in one transaction
 const MAX_GROUP: usize = 256;
@@ -22,17 +22,28 @@ const ZSTD_LEVEL: i32 = 3;
 /// Most events or payloads one prune job deletes, so writes queued behind it aren't held up long
 pub const PRUNE_CHUNK: usize = 2000;
 
+/// Payloads one trim job deletes. They're large, so fewer at a time avoids deleting too much.
+const TRIM_RAW: usize = 100;
+
+/// Events one trim job deletes
+const TRIM_EVENTS: usize = 1000;
+
+/// Highest severity deleted before the rest when the database is too large: `info`
+const TRIM_FIRST: Severity = Severity::Info;
+
 pub const INSERT_FTS: &str = "INSERT INTO events_fts (rowid, text) VALUES (?1, ?2)";
 
 pub enum Job {
     Write { batch: WriteBatch, reply: oneshot::Sender<Result<WriteResult>> },
     Prune { cutoffs: Cutoffs, reply: oneshot::Sender<Result<Pruned>> },
+    Trim { reply: oneshot::Sender<Result<Trimmed>> },
     Vacuum { reply: oneshot::Sender<Result<()>> },
 }
 
 enum Done {
     Write(WriteResult),
     Prune(Pruned),
+    Trim(Trimmed),
     Vacuum,
 }
 
@@ -63,6 +74,7 @@ pub fn run(mut conn: Connection, mut rx: mpsc::Receiver<Job>, live: broadcast::S
                     match (job, done) {
                         (Job::Write { reply, .. }, Done::Write(r)) => drop(reply.send(Ok(r))),
                         (Job::Prune { reply, .. }, Done::Prune(r)) => drop(reply.send(Ok(r))),
+                        (Job::Trim { reply }, Done::Trim(r)) => drop(reply.send(Ok(r))),
                         (Job::Vacuum { reply }, Done::Vacuum) => drop(reply.send(Ok(()))),
                         _ => unreachable!("results are in job order"),
                     }
@@ -80,6 +92,7 @@ pub fn run(mut conn: Connection, mut rx: mpsc::Receiver<Job>, live: broadcast::S
                     match job {
                         Job::Write { reply, .. } => drop(reply.send(Err(err()))),
                         Job::Prune { reply, .. } => drop(reply.send(Err(err()))),
+                        Job::Trim { reply } => drop(reply.send(Err(err()))),
                         Job::Vacuum { reply } => drop(reply.send(Err(err()))),
                     }
                 }
@@ -97,6 +110,7 @@ fn commit(conn: &mut Connection, jobs: &[Job], seq: &mut i64, committed: &mut Ve
         done.push(match job {
             Job::Write { batch, .. } => Done::Write(write(&tx, batch, seq, &mut rollups, committed)?),
             Job::Prune { cutoffs, .. } => Done::Prune(prune(&tx, cutoffs)?),
+            Job::Trim { .. } => Done::Trim(trim(&tx)?),
             Job::Vacuum { .. } => {
                 tx.execute_batch("PRAGMA incremental_vacuum")?;
                 Done::Vacuum
@@ -187,14 +201,7 @@ fn prune(tx: &Transaction, c: &Cutoffs) -> Result<Pruned> {
         .prepare_cached("SELECT seq FROM events WHERE ts < ?1 ORDER BY ts LIMIT ?2")?
         .query_map(params![c.events.timestamp_millis(), PRUNE_CHUNK as i64], |r| r.get(0))?
         .collect::<rusqlite::Result<_>>()?;
-    {
-        let mut del_fts = tx.prepare_cached("DELETE FROM events_fts WHERE rowid = ?1")?;
-        let mut del_event = tx.prepare_cached("DELETE FROM events WHERE seq = ?1")?;
-        for seq in &seqs {
-            del_fts.execute([seq])?;
-            del_event.execute([seq])?;
-        }
-    }
+    delete_events(tx, &seqs)?;
     let raw = tx.execute(
         "DELETE FROM raw WHERE id IN (SELECT id FROM raw WHERE recv < ?1 LIMIT ?2)",
         params![c.raw.timestamp_millis(), PRUNE_CHUNK as i64],
@@ -202,6 +209,45 @@ fn prune(tx: &Transaction, c: &Cutoffs) -> Result<Pruned> {
     let rollups = tx.execute("DELETE FROM rollup_1m WHERE bucket < ?1", [c.minute_rollups.timestamp()])?
         + tx.execute("DELETE FROM rollup_1h WHERE bucket < ?1", [c.hour_rollups.timestamp()])?;
     Ok(Pruned { events: seqs.len(), raw, rollups })
+}
+
+/// Delete the oldest chunk of whatever goes first: payloads, then events up to [`TRIM_FIRST`],
+/// then any events
+fn trim(tx: &Transaction) -> Result<Trimmed> {
+    let raw =
+        tx.execute("DELETE FROM raw WHERE id IN (SELECT id FROM raw ORDER BY recv LIMIT ?1)", [TRIM_RAW as i64])?;
+    if raw > 0 {
+        return Ok(Trimmed { raw, events: 0 });
+    }
+    for up_to in [TRIM_FIRST, Severity::Crit] {
+        let seqs: Vec<i64> = tx
+            .prepare_cached("SELECT seq FROM events WHERE severity <= ?1 ORDER BY ts LIMIT ?2")?
+            .query_map(params![severity_level(up_to), TRIM_EVENTS as i64], |r| r.get(0))?
+            .collect::<rusqlite::Result<_>>()?;
+        if !seqs.is_empty() {
+            delete_events(tx, &seqs)?;
+            // Deleting from the search index only marks entries; merging is what frees their pages
+            tx.execute("INSERT INTO events_fts (events_fts, rank) VALUES ('merge', 2000)", [])?;
+            return Ok(Trimmed { raw: 0, events: seqs.len() });
+        }
+    }
+    Ok(Trimmed::default())
+}
+
+fn delete_events(tx: &Transaction, seqs: &[i64]) -> Result<()> {
+    let mut del_fts = tx.prepare_cached("DELETE FROM events_fts WHERE rowid = ?1")?;
+    let mut del_event = tx.prepare_cached("DELETE FROM events WHERE seq = ?1")?;
+    for seq in seqs {
+        del_fts.execute([seq])?;
+        del_event.execute([seq])?;
+    }
+    Ok(())
+}
+
+/// Bytes in pages that hold data
+pub fn used_bytes(conn: &Connection) -> Result<u64> {
+    let pragma = |name: &str| conn.pragma_query_value(None, name, |r| r.get::<_, i64>(0));
+    Ok(((pragma("page_count")? - pragma("freelist_count")?).max(0) * pragma("page_size")?) as u64)
 }
 
 type RollupKey = (String, String, String, String, &'static str, i64);

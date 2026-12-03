@@ -1,6 +1,10 @@
 //! Human-readable output. Kept apart from the client so a terminal dashboard can reuse the same
 //! queries later.
+//!
+//! Events carry text chosen by whoever caused them, so nothing from the agent is printed as is:
+//! [`printable`] escapes whatever a terminal could act on.
 
+use std::borrow::Cow;
 use std::fmt::Write;
 
 use chrono::{DateTime, Local, Utc};
@@ -13,6 +17,61 @@ const MAX_CELL: usize = 28;
 
 /// Most characters in a statistics sparkline; longer series are summed into fewer cells
 const SPARK_WIDTH: usize = 48;
+
+/// Text with control characters (terminal escape sequences, line breaks) and invisible formatting
+/// characters (text direction, zero width) written out, e.g. `\u{1b}`
+pub fn printable(s: &str) -> Cow<'_, str> {
+    if !s.chars().any(is_unsafe) {
+        return Cow::Borrowed(s);
+    }
+    let mut out = String::with_capacity(s.len() + 16);
+    for c in s.chars() {
+        if is_unsafe(c) {
+            let _ = write!(out, "\\u{{{:x}}}", c as u32);
+        } else {
+            out.push(c);
+        }
+    }
+    Cow::Owned(out)
+}
+
+/// [`printable`] for text of several lines, whose line breaks are kept
+pub fn printable_lines(s: &str) -> String {
+    s.split('\n').map(printable).collect::<Vec<_>>().join("\n")
+}
+
+/// A value as one line of JSON
+pub fn json_line<T: serde::Serialize>(value: &T) -> serde_json::Result<String> {
+    serde_json::to_string(value).map(|s| printable_json(&s))
+}
+
+/// A value as indented JSON
+pub fn json_pretty<T: serde::Serialize>(value: &T) -> serde_json::Result<String> {
+    serde_json::to_string_pretty(value).map(|s| printable_json(&s))
+}
+
+/// JSON text with the unsafe characters it doesn't escape itself escaped. They can only be inside
+/// strings, so it's still the same JSON.
+fn printable_json(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for c in s.chars() {
+        if c != '\n' && is_unsafe(c) {
+            for unit in c.encode_utf16(&mut [0; 2]) {
+                let _ = write!(out, "\\u{unit:04x}");
+            }
+        } else {
+            out.push(c);
+        }
+    }
+    out
+}
+
+fn is_unsafe(c: char) -> bool {
+    c.is_control()
+        || matches!(c,
+            '\u{ad}' | '\u{61c}' | '\u{180e}' | '\u{200b}'..='\u{200f}' | '\u{2028}'..='\u{202e}'
+            | '\u{2060}'..='\u{206f}' | '\u{feff}' | '\u{fff9}'..='\u{fffb}' | '\u{e0000}'..='\u{e007f}')
+}
 
 pub fn events_table(events: &[Event]) -> String {
     if events.is_empty() {
@@ -60,7 +119,7 @@ pub fn event_line(e: &Event) -> String {
         e.origin.as_ref().map(origin).unwrap_or_default(),
         e.id
     );
-    line
+    printable(&line).into_owned()
 }
 
 /// Statistics as a table: one row per series with its total and a sparkline
@@ -148,7 +207,7 @@ pub fn checks(hosts: &[HostChecks]) -> String {
 }
 
 pub fn status(s: &Status) -> String {
-    let mut out = format!("{}: oversight {}\n\n", s.health.host, s.health.version);
+    let mut out = format!("{}: oversight {}\n\n", printable(&s.health.host), printable(&s.health.version));
 
     let all: Vec<_> = s.checks.iter().flat_map(|h| &h.checks).collect();
     let count = |st: CheckStatus| all.iter().filter(|c| c.status == st).count();
@@ -208,7 +267,7 @@ pub fn event_detail(d: &EventDetail) -> String {
     let mut out = String::new();
     let mut line = |label: &str, value: String| {
         if !value.is_empty() {
-            let _ = writeln!(out, "{label:<12}{value}");
+            let _ = writeln!(out, "{label:<12}{}", printable(&value));
         }
     };
     line("id", e.id.to_string());
@@ -225,7 +284,8 @@ pub fn event_detail(d: &EventDetail) -> String {
     line("fingerprint", e.fingerprint.clone().unwrap_or_default());
     if !e.attrs.is_empty() {
         let _ = writeln!(out, "attrs");
-        let _ = writeln!(out, "{}", indent(&serde_json::to_string_pretty(&e.attrs).unwrap_or_default()));
+        let _ =
+            writeln!(out, "{}", indent(&printable_lines(&serde_json::to_string_pretty(&e.attrs).unwrap_or_default())));
     }
     match &d.raw {
         Some(raw) => {
@@ -233,7 +293,7 @@ pub fn event_detail(d: &EventDetail) -> String {
                 out,
                 "raw         {} bytes of {}, received {} ({})",
                 raw.body.len(),
-                raw.content_type,
+                printable(&raw.content_type),
                 local_time(raw.recv),
                 raw.id.0
             );
@@ -247,17 +307,19 @@ pub fn event_detail(d: &EventDetail) -> String {
     out
 }
 
-/// A payload pretty-printed if it's JSON, as is otherwise
+/// A payload pretty-printed if it's JSON, line by line otherwise
 pub fn pretty_body(body: &str) -> String {
-    serde_json::from_str::<serde_json::Value>(body)
+    let text = serde_json::from_str::<serde_json::Value>(body)
         .ok()
         .and_then(|v| serde_json::to_string_pretty(&v).ok())
-        .unwrap_or_else(|| body.trim_end().to_owned())
+        .unwrap_or_else(|| body.trim_end().to_owned());
+    printable_lines(&text)
 }
 
 fn table(header: &[&str], rows: &[Vec<String>]) -> String {
+    let rows: Vec<Vec<Cow<str>>> = rows.iter().map(|row| row.iter().map(|cell| printable(cell)).collect()).collect();
     let mut widths: Vec<usize> = header.iter().map(|h| h.chars().count()).collect();
-    for row in rows {
+    for row in &rows {
         for (w, cell) in widths.iter_mut().zip(row) {
             *w = (*w).max(cell.chars().count());
         }
@@ -278,8 +340,8 @@ fn table(header: &[&str], rows: &[Vec<String>]) -> String {
         out.push('\n');
     };
     emit(&mut header.iter().copied());
-    for row in rows {
-        emit(&mut row.iter().map(String::as_str));
+    for row in &rows {
+        emit(&mut row.iter().map(|cell| cell.as_ref()));
     }
     out
 }
@@ -376,6 +438,75 @@ mod tests {
         assert!(lines[1].contains("192.0.2.1 (US)"));
         assert!(lines[1].ends_with(&e.id.to_string()));
         assert_eq!(events_table(&[]), "no matching events\n");
+    }
+
+    #[test]
+    fn text_from_events_cant_control_the_terminal() {
+        assert_eq!(printable("/index.php ünïcödé 日本"), "/index.php ünïcödé 日本");
+        assert_eq!(
+            printable("a\x1b[31m\r\n\u{9b}2J\x7f\u{202e}b"),
+            "a\\u{1b}[31m\\u{d}\\u{a}\\u{9b}2J\\u{7f}\\u{202e}b"
+        );
+
+        let evil = "x\x1b]0;pwned\x07\u{9b}31m\u{202e}\ny";
+        let mut e = Event::new(evil, evil, Category::Other(evil.into()), evil);
+        e.actor = Some(Entity { kind: evil.into(), id: Some(evil.into()), name: Some(evil.into()) });
+        e.target = Some(Entity { kind: evil.into(), id: None, name: None });
+        e.origin = Some(Origin { ip: None, country: Some(evil.into()), asn: None });
+        e.fingerprint = Some(evil.into());
+        e.attrs.insert(evil.into(), evil.into());
+        let raw = oversight_core::api::RawPayload {
+            id: oversight_core::event::RawRef(e.id),
+            recv: Utc::now(),
+            source: evil.into(),
+            content_type: evil.into(),
+            body: evil.into(),
+        };
+        let check = oversight_core::api::Check {
+            id: evil.into(),
+            kind: evil.into(),
+            status: CheckStatus::Warn,
+            since: Utc::now(),
+            detail: Some(evil.into()),
+        };
+        let hosts = [HostChecks { host: evil.into(), checks: vec![check] }];
+        let series = oversight_core::api::StatsSeries {
+            group: [(Dimension::Action, evil.to_owned())].into(),
+            other: false,
+            total: 1,
+            counts: vec![1],
+        };
+        let st = Stats {
+            start: Utc::now(),
+            bucket: oversight_core::api::Bucket::Hour,
+            buckets: 1,
+            group_by: vec![Dimension::Action],
+            series: vec![series],
+            total: 1,
+        };
+        let health = oversight_core::api::Health { host: evil.into(), version: evil.into() };
+        let outputs = [
+            events_table(std::slice::from_ref(&e)),
+            event_line(&e),
+            event_detail(&EventDetail { event: e.clone(), raw: Some(raw) }),
+            pretty_body(evil),
+            checks(&hosts),
+            stats(&st),
+            status(&Status { health, checks: hosts.to_vec(), last_day: st, recent: vec![e.clone()] }),
+        ];
+        for out in &outputs {
+            assert!(out.contains("pwned") || out.contains("x\\u{1b}"), "{out:?}");
+            assert!(!out.chars().any(|c| c != '\n' && is_unsafe(c)), "{out:?}");
+        }
+        assert_eq!(outputs[0].lines().count(), 2, "a line break in a cell doesn't start a new row");
+        assert_eq!(outputs[1].lines().count(), 1);
+
+        let odd = "\u{9b}31m\u{202e}\u{e0041}\x1b\n\x7f";
+        e.action = odd.into();
+        for json in [json_line(&e).unwrap(), json_pretty(&e).unwrap()] {
+            assert!(!json.chars().any(|c| c != '\n' && is_unsafe(c)), "{json:?}");
+            assert_eq!(serde_json::from_str::<Event>(&json).unwrap(), e, "still the same JSON");
+        }
     }
 
     #[test]

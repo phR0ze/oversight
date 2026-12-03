@@ -3,7 +3,7 @@
 Oversight collects health and security events from a small fleet of self-hosted Linux machines,
 stores them, and serves them to a command line client and (later) a mobile and desktop app.
 
-Status: **in development**. M0 to M2 are built (see [v1 milestones](#v1-milestones)); later parts
+Status: **in development**. M0 to M2.1 are built (see [v1 milestones](#v1-milestones)); later parts
 of this document are still plans.
 
 > All hostnames, domains and addresses in this document are placeholders (`example.com`,
@@ -145,7 +145,9 @@ Rules:
 - **Persist before acknowledging.** A webhook request gets its 2xx only after its events are
   committed, since senders like Pangolin don't replay history.
 - **Summarize high-volume input at ingest.** Not every proxied request is an event; denied or
-  suspicious ones are, everything else becomes counters.
+  suspicious ones are, everything else becomes counters. What anyone on the internet can trigger
+  is capped, so it can't push out the rest.
+- **Redact before storing**, see [Redaction](#redaction).
 
 ### Pangolin event streaming
 
@@ -181,9 +183,18 @@ Requirements this puts on the agent's Pangolin webhook source:
   `system`, severity `warn`) so the loss is visible. Row IDs are shared by all of a Pangolin
   instance's organizations, so with more than one organization the IDs a destination sees skip
   legitimately; the source's `detectGaps` option turns this off for such hosts.
-- **Positions.** The last row ID seen per organization and log type is the source's checkpoint,
-  committed with each batch. It's kept even with `detectGaps` off, since counting allowed requests
-  depends on it.
+- **Positions.** The last row ID seen per organization and log type is kept in the source's
+  checkpoint, committed with each batch, even with `detectGaps` off, since counting allowed
+  requests depends on it.
+- **Cap denied requests.** At most `maxDeniedPerHour` (default 1000) are stored as events per hour
+  of row time. The rest are only counted, and a `request.flood` event (category `security`,
+  severity `warn`) marks the hour. How many were stored per hour is part of the checkpoint (for 48
+  hours), so a redelivery is neither stored nor counted twice.
+- **Authenticate first.** The token is checked before any of the body is read. The listener takes
+  at most 64 connections, 5 seconds for headers, 30 seconds and one request per connection.
+  Rejected tokens are logged at most once a minute.
+- **Store only what became events.** The stored payload holds a batch's redacted rows without
+  allowed requests and those over the cap. It's no longer byte for byte what was received.
 - **Bind before the address exists.** The webhook usually listens on the container bridge's
   gateway address, which only exists once podman creates the bridge. It binds with
   `IP_FREEBIND`, so the agent never waits for the container stack.
@@ -196,13 +207,21 @@ How the webhook source maps Pangolin's log types (implemented in
 | `access` | `auth` | `access` | success if allowed | `notice` allowed, `warn` denied | user or API key / resource |
 | `connection` | `network` | `connection` | success | `info` | client (user in attrs) / private resource |
 | `action` | `config` | `admin.<action>` | success | `notice` | user or API key |
-| `request`, denied | `security` | `request.denied` | failure | `info` | user if any / resource |
+| `request`, denied | `security` | `request.denied` | failure | `info` | user if any / resource; counted only over the hourly cap |
 | `request`, allowed | no event (high volume, not security events): counted in the rollups as `network` / `request.allowed` / `success` / `debug`. Only rows past the stored position are counted, so a redelivery isn't counted twice | | | | |
 | anything else | `pangolin` | the log type | unknown | `info` | the whole row kept in `attrs.data` |
 
-Names (users, clients, resources) are looked up read-only in Pangolin's database, which is in WAL
-mode, so the agent needs write access to its directory for the `-shm` file. Without the database
-events carry IDs only.
+Names (users, clients, resources) are looked up read-only in Pangolin's database; without it events
+carry IDs only. **The agent doesn't open that database itself** (`dbSocket`): it also holds password
+hashes and sessions, and writing to it decides who may log in. `oversight pangolin-db`, a separate
+process without network access, answers two fixed questions over a Unix socket only the agent may
+use: names for given IDs, and the clients online now. The database is in WAL mode, but SQLite can
+read it without write access as long as Pangolin has it open, since the `-shm` and `-wal` files then
+exist. While Pangolin is stopped, lookups fail and are retried. `dbPath`, where the agent opens the
+file itself, remains for setups without the helper.
+
+Pangolin's own request log currently leaves the `headers` and `query` columns empty, but it streams
+the full original URL and free-form `metadata`.
 
 The client-connect source polls the `online` flag of Pangolin's `clients` table (Pangolin has no
 event for it) and emits `client.connect` (`notice`) and `client.disconnect` (`info`). The set of
@@ -239,7 +258,8 @@ Field names borrow from the Elastic Common Schema (ECS) where it has a suitable 
 | `sig` | **reserved** for a future origin signature, see [Security](#security) |
 
 In JSON, empty optional fields are left out, and `category` keeps values it doesn't know (e.g. from
-a newer agent) as plain strings. `source` is the config's source ID, e.g. `pangolin`.
+a newer agent) as plain strings. `source` is the config's source ID, e.g. `pangolin`,
+or `oversight` for events the agent raises itself.
 
 `core` defines typed structs for known kinds. Unknown kinds pass through generically, so an exec
 plugin or a newer agent never breaks an older hub or client.
@@ -259,6 +279,10 @@ kept in memory, so after a restart every source starts at `unknown` again.
   `crit` while it is failing and being restarted, with the error in `detail`.
 - `stream.<id>` (kind `stream`), for a Pangolin webhook with `detectGaps`: `warn` for 24 hours
   after a `stream.gap` event, `ok` otherwise.
+- `store.size` (kind `store`): `warn` for 24 hours after a `store.trimmed` event (see
+  [Retention defaults](#retention-defaults)), `ok` otherwise.
+- `disk.data` (kind `disk`): free space where the database lives. `warn` under 10% (at most 10 GiB),
+  `crit` under 2% (at most 2 GiB).
 
 ## Storage
 
@@ -280,8 +304,10 @@ SQLite in WAL mode, one store per agent (`events.db` in the data directory).
 - **Sequence numbers.** The writer gives each new event the next `seq`, in commit order. The last
   one handed out is kept in a `meta` table, so numbers are never reused even after retention
   deletes every event. `seq` is where a live stream resumes and the replication cursor.
-- **Raw payloads** in a separate zstd-compressed table, stored only when at least one of their
-  events is new, so redeliveries don't keep copies.
+- **Raw payloads**, redacted, in a separate zstd-compressed table, stored only when at least one of
+  their events is new, so redeliveries don't keep copies.
+- **Private files.** The database and its WAL files are `0600`, the data directory `0700` if the
+  agent creates it.
 - **Checkpoints** in their own table, one row per source.
 - **Rollup tables**: counts per minute (`rollup_1m`) and per hour (`rollup_1h`) by host, source,
   category, action, outcome and severity, in UTC buckets by event time, updated in the same
@@ -320,6 +346,10 @@ The agent's retention job runs a minute after startup and then daily. It deletes
 time and raw payloads by receive time, a chunk of 2000 at a time through the writer so webhook
 commits aren't held up, then runs `PRAGMA incremental_vacuum`. Minute rollups are kept for a
 fixed 14 days, which is as far back as statistics with buckets under an hour can go.
+
+**Size limit.** `retention.maxDatabaseMb` (default 4096 on a hub, 1024 on an edge) is checked every
+10 minutes. Past it the oldest data is deleted until the database is 10% below: raw payloads first,
+then events up to `info`, then any. Rollups stay. A `store.trimmed` event (`warn`) reports it.
 
 Rejected alternatives: DuckDB (single writer, too heavy for a small VPS), fjall/redb (would need a
 custom query layer), VictoriaLogs/Loki/ClickHouse (extra services and memory, breaks the single
@@ -398,7 +428,9 @@ oversight config validate <file>                      # used by the Nix build
   controls access. That still works with the network down. `--hub <name>` goes remote over mTLS
   with a user key from `~/.config/oversight/client.toml`.
 - **Output**: human-readable tables by default, `--json` on every query command (NDJSON for event
-  lists and the live tail) for scripting. Formatting is
+  lists and the live tail) for scripting. Events carry text chosen by attackers, so control and
+  invisible formatting characters are always escaped, in text and JSON (except `show --raw` into a
+  file or pipe). Formatting is
   separate from `oversight-client`, so a terminal dashboard can be added later on the same client.
 - **v1 is plain output.** A `tui` dashboard is deferred.
 
@@ -426,7 +458,34 @@ Considered and rejected:
 ## Security
 
 ### Transport
-- **mTLS on every connection**: client to hub, edge to hub, hub to hub. Both sides pin keys.
+- **mTLS on every connection**: client to hub, edge to hub, hub to hub. Both sides pin keys. TLS 1.3
+  only.
+- **Bounded before authentication**: every network listener limits connections, header and total
+  time, and reads nothing it doesn't need before it knows who is asking (as the webhook does since
+  0.4.0).
+- **Access is recorded**: remote connections and rejected keys become events, with rejections
+  summarized so they can't flood the store. Removing a key also closes its open streams.
+
+### Privileges
+- **The agent runs as its own user with no capabilities**, in a read-only system, and writes only its
+  own state. Secrets reach it as systemd credentials.
+- **Anything needing more is a separate helper** with no network access, a fixed set of questions and
+  a socket only the agent may use, e.g. `oversight pangolin-db`: a dynamic user that may read any
+  file, in an otherwise empty root with only that database's directory, read-only. Future sources
+  that need privileges follow the same pattern.
+- `nix/test.nix` checks this in a VM, from inside each service's own view of the system.
+
+### Redaction
+Received data is redacted before anything is stored, indexed or logged:
+- Fields named like a credential (password, token, secret, cookie, authorization, API key, ...) lose
+  their value.
+- Of request headers only a list of harmless ones keep theirs.
+- Query strings keep parameter names but lose values, also inside URLs, which lose user names,
+  passwords and fragments as well.
+- JSON inside strings is treated the same.
+
+This works by name and shape, so a secret in an unexpected place, such as a URL path, is kept.
+Payloads stored before 0.4.0 aren't rewritten; they expire within `rawDays`.
 
 ### No message-level encryption
 Decided against encrypting events end to end. Hubs store normalized events readable, so graphs,
@@ -437,19 +496,26 @@ costing server-side queries and adding key management. Revisit if a hub ever run
 trusted than the reverse proxy itself.
 
 ### Later hardening
-- **Origin signatures**: an edge signs its events with its host key, so clients can detect a
+- **Origin signatures** (soon after v1, since a security log should show tampering): an agent signs
+  its events with its identity key, so clients can detect a
   compromised hub forging or altering them. The envelope reserves `sig` now; this requires a
   deterministic serialization.
 - **Raw payloads stay on their origin**: edges replicate normalized events only, and drill-in to a
   raw payload is forwarded through the edge's existing outbound connection.
 
 ### Identity and trust
-- **Edges** reuse their SSH host ed25519 key, passed to the agent through systemd `LoadCredential`.
-  No new secret is needed.
-- **Hubs** have their own identity key.
+- **Every agent has its own Oversight identity key**, hubs and edges alike, passed through systemd
+  `LoadCredential`. Edges reusing their SSH host key was decided against: a compromised agent could
+  then impersonate the host over SSH.
+- **Pinning**: self-signed certificates, with only the ed25519 public key compared. Nothing expires
+  and no CA is needed.
+- **A key is tied to the hosts it may report for.** A hub rejects events whose `host` isn't the
+  sending edge's own, and takes events of other hosts only from a peer hub, so one compromised edge
+  can't forge another's history.
 - **Phones** generate their key on the device. It is stored encrypted under an Android Keystore
   wrapping key. Only the public key leaves the device.
-- **CLI users** get a key from `oversight pair`, or from sops on Linux.
+- **CLI users** get a key from `oversight pair`, or from sops on Linux. A key file other users can
+  read is refused.
 - **Hubs authorize by a declared allowlist** of edge, peer and client public keys, like
   `authorized_keys`. Each host's build stays self-contained, with no cross-host evaluation.
 
@@ -474,8 +540,9 @@ Everything except device enrollment is configured through NixOS modules.
 - **This repository** provides `packages` and a generic `nixosModules.default` (role, keys, peers,
   a plain list of sources and checks) that anyone can use. Since M1: `services.oversight` in
   `nix/module.nix`, with `settings` as the agent's JSON config (validated with
-  `oversight config validate` at build time), a sandboxed root service, a socket group for the
-  CLI, and `readWritePaths` for other applications' WAL databases.
+  `oversight config validate` at build time), sandboxed unprivileged services and a socket group for
+  the CLI. The module rewrites each `tokenFile` to a systemd credential and each `dbPath` to the
+  database helper's socket.
 - **A downstream NixOS configuration** adds a thin glue module mapping its own conventions (secret
   handling, alert registrations, build-time arguments) onto it.
 
@@ -565,17 +632,32 @@ the staging VM with a week of real Pangolin deliveries.
 **Done when** the CLI shows aggregated statistics for a week of Pangolin access and live-tails new
 events.
 
+### M2.1: Hardening
+**Status: built** (v0.4.0), tested locally and in a NixOS VM. Done once verified on the staging VM,
+together with M2.
+
+- The agent runs unprivileged; `oversight pangolin-db` helper for Pangolin's database.
+- Redaction before storing; stored payloads hold only rows that became events.
+- Control characters escaped in all CLI output.
+- Webhook: token before body, connection limits and timeouts.
+- Hourly cap on stored denied requests, database size limit, `store.size` and `disk.data` checks.
+- Private database files; SQLite with the fix for RUSTSEC-2026-0459; `just audit`, `just vm-test`.
+
+**Done when** the staging VM runs a week of real Pangolin deliveries on it.
+
 ### M3: Remote access over mTLS
-- rustls mTLS listener, hub identity key.
-- Client key allowlist declared in Nix, `oversight pair`.
-- `~/.config/oversight/client.toml`, writable by a Nix module.
+- rustls mTLS listener (TLS 1.3, limits before authentication), hub identity key from sops.
+- Client key allowlist declared in Nix; every allowed key may read everything. `oversight pair`
+  creates a key and prints the Nix line for it.
+- Events for remote connections and rejected keys; removing a key closes its streams.
+- `~/.config/oversight/client.toml`, writable by a Nix module. Readable key files are refused.
 - `--hub <name>` on every command.
 
 **Done when** `oversight --hub <staging> events` works from a workstation and an unknown key is
 rejected.
 
 ### M4: Hub to hub
-- Replication by origin and `seq` cursor, idempotent inserts.
+- Replication by origin and `seq` cursor, idempotent inserts, origin checked against the sending key.
 - Peer heartbeat and "peer silent" events from the observer.
 - Fingerprint deduplication.
 - CLI fleet-wide queries from either hub, with failover.
@@ -585,8 +667,8 @@ rejected.
 shows the stopped hub's history through the other.
 
 ### M5: Edge and metrics
-- Edge role: outbound mTLS to both hubs using the SSH host key, store-and-forward queue, edge key
-  allowlist on the hubs.
+- Edge role: outbound mTLS to both hubs with its own identity key, store-and-forward queue, edge key
+  allowlist on the hubs naming the host each key may report for.
 - Metrics: `sysinfo` probe on every agent, metrics table, downsampling, `/metrics` and a CLI
   command.
 - Absence detection for edges on both hubs.

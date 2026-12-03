@@ -9,7 +9,9 @@ use oversight_core::config::SourceConfig;
 use oversight_store::Store;
 use tokio_util::sync::CancellationToken;
 
+mod http;
 pub mod pangolin;
+mod redact;
 
 /// What a running source gets from the agent
 #[derive(Clone)]

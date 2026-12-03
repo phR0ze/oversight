@@ -28,7 +28,8 @@ Update versions as needed to comply with semantic versioning. All Rust crates sh
 
 #### Check
 Run `just check` (format check, clippy with warnings as errors, tests) before considering a change
-done.
+done. Also run `just audit` when dependencies change and `just vm-test` when `nix/` or the agent's
+privileges change.
 
 ## Design
 `docs/design.md` is the source of truth for the architecture, decisions and milestones. Keep it in
