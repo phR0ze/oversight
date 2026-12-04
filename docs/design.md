@@ -460,6 +460,9 @@ Considered and rejected:
 ### Transport
 - **mTLS on every connection**: client to hub, edge to hub, hub to hub. Both sides pin keys. TLS 1.3
   only.
+- **rustls with the `ring` provider**, chosen over `aws-lc-rs` for its lighter build. No OpenSSL.
+- **Port 9873/tcp** by default, configurable. The NixOS module opens it in the firewall only with
+  `openFirewall = true`.
 - **Bounded before authentication**: every network listener limits connections, header and total
   time, and reads nothing it doesn't need before it knows who is asking (as the webhook does since
   0.4.0).
@@ -646,7 +649,8 @@ together with M2.
 **Done when** the staging VM runs a week of real Pangolin deliveries on it.
 
 ### M3: Remote access over mTLS
-- rustls mTLS listener (TLS 1.3, limits before authentication), hub identity key from sops.
+- rustls (`ring`) mTLS listener on port 9873 (TLS 1.3, limits before authentication), hub identity
+  key from sops.
 - Client key allowlist declared in Nix; every allowed key may read everything. `oversight pair`
   creates a key and prints the Nix line for it.
 - Events for remote connections and rejected keys; removing a key closes its streams.
