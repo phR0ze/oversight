@@ -207,6 +207,52 @@ async fn stats_checks_and_manifest() {
 }
 
 #[tokio::test]
+async fn sources_add_their_own_checks() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = dir.path().join("db.sqlite");
+    let pangolin = rusqlite::Connection::open(&db).unwrap();
+    pangolin
+        .execute_batch(
+            "CREATE TABLE sites (siteId INTEGER PRIMARY KEY, name TEXT);
+             CREATE TABLE resources (resourceId INTEGER PRIMARY KEY, name TEXT, fullDomain TEXT);
+             CREATE TABLE targetHealthCheck (targetHealthCheckId INTEGER PRIMARY KEY, name TEXT);
+             CREATE TABLE statusHistory (id INTEGER PRIMARY KEY AUTOINCREMENT, entityType TEXT, entityId INTEGER,
+                 orgId TEXT, status TEXT, timestamp INTEGER);
+             INSERT INTO sites VALUES (42, 'homelab');
+             INSERT INTO statusHistory (entityType, entityId, orgId, status, timestamp)
+                 VALUES ('site', 42, 'org-1', 'offline', 1790000000);",
+        )
+        .unwrap();
+    let json = serde_json::json!({
+        "version": 1, "host": "vps-a", "role": "hub",
+        "dataDir": dir.path().join("data"), "socket": dir.path().join("run/oversight.sock"),
+        "sources": [{ "type": "pangolinStatus", "id": "status", "dbPath": db, "intervalSecs": 1 }]
+    });
+    let config = AgentConfig::from_json(&json.to_string()).unwrap();
+    let client = LocalClient::new(&config.socket);
+    let shutdown = CancellationToken::new();
+    let task = tokio::spawn(oversight_agent::run(config, shutdown.clone()));
+    wait_for_socket(&client).await;
+
+    let mut site = None;
+    for _ in 0..100 {
+        site = client.checks().await.unwrap()[0].checks.iter().find(|c| c.id == "site.42").cloned();
+        if site.is_some() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    let site = site.expect("the status source reports the site");
+    assert_eq!((site.kind.as_str(), site.status), ("site", CheckStatus::Crit));
+    assert_eq!(site.detail.as_deref(), Some("homelab: offline"));
+    let manifest = client.manifest().await.unwrap();
+    assert!(manifest[0].checks.iter().any(|c| c.id == "site.42" && c.description.contains("homelab")));
+
+    shutdown.cancel();
+    tokio::time::timeout(Duration::from_secs(10), task).await.expect("agent stops").unwrap().unwrap();
+}
+
+#[tokio::test]
 async fn a_failing_source_is_a_crit_check() {
     let dir = tempfile::tempdir().unwrap();
     // Take the webhook's port first, so the source can't bind it

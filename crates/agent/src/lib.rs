@@ -47,7 +47,8 @@ pub async fn run(config: AgentConfig, shutdown: CancellationToken) -> anyhow::Re
 
     let retention = config.retention.effective(config.role);
     let checks = checks::Checks::new(&config);
-    let ctx = SourceContext { host: config.host.clone(), store: store.clone(), shutdown: shutdown.clone() };
+    let ctx =
+        SourceContext { checks: checks.live(), ..SourceContext::new(&config.host, store.clone(), shutdown.clone()) };
     let mut tasks = JoinSet::new();
     for source in sources {
         tasks.spawn(supervise(source, ctx.clone(), checks.clone()));

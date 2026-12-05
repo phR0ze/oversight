@@ -3,7 +3,15 @@
 { testers, writeText, python3, coreutils, util-linux, module }:
 let
   dbDir = "/var/lib/pangolin/db";
-  webhook = "http://127.0.0.1:9872/";
+  fixtures = ../crates/sources/tests/fixtures;
+
+  # A denied request carrying credentials in its query, headers and URL
+  secretRow = writeText "secret-row.sql" ''
+    INSERT INTO requestAuditLog (timestamp, orgId, action, reason, resourceId, ip, path, query, headers,
+        originalRequestURL)
+    VALUES (strftime('%s', 'now'), 'org-1', 0, 201, 7, '192.0.2.44', '/wp-login.php', 'token=s3cr3t-query',
+        '{"cookie":"s3cr3t-cookie"}', 'https://cloud.example.com/wp-login.php?token=s3cr3t-url');
+  '';
 
   fakePangolin = writeText "fake-pangolin.py" ''
     import os, sqlite3, time
@@ -11,28 +19,17 @@ let
     os.chmod("${dbDir}", 0o700)
     os.umask(0o077)
     db = sqlite3.connect("${dbDir}/db.sqlite", isolation_level=None)
-    db.executescript("""
-      PRAGMA journal_mode = WAL;
-      CREATE TABLE IF NOT EXISTS resources (resourceId INTEGER PRIMARY KEY, name TEXT, fullDomain TEXT);
-      CREATE TABLE IF NOT EXISTS siteResources (siteResourceId INTEGER PRIMARY KEY, name TEXT);
-      CREATE TABLE IF NOT EXISTS "user" (userId TEXT PRIMARY KEY, username TEXT, passwordHash TEXT);
-      CREATE TABLE IF NOT EXISTS clients (clientId INTEGER PRIMARY KEY, name TEXT, userId TEXT, online INTEGER);
-      INSERT OR IGNORE INTO resources VALUES (7, 'Cloud', 'cloud.example.com');
-      INSERT OR IGNORE INTO "user" VALUES ('u1', 'alice', 'hash');
-      INSERT OR IGNORE INTO clients VALUES (11, 'alice-laptop', 'u1', 0);
-    """)
-    # Come online when told to, through the WAL
+    db.execute("PRAGMA journal_mode = WAL")
+    db.executescript(open("${fixtures}/pangolin-schema.sql").read())
+    # Act when told to, through the WAL: /run/sql holds SQL to run once, /run/client-online a state
     while True:
         online = os.path.exists("/run/client-online")
         db.execute("UPDATE clients SET online = ? WHERE clientId = 11 AND online != ?", (online, online))
+        if os.path.exists("/run/sql"):
+            db.executescript(open("/run/sql").read())
+            os.remove("/run/sql")
         time.sleep(0.2)
   '';
-
-  row = id: ''{"event": "request", "data": {"id": ${toString id}, "orgId": "org-1", "action": 0, "resourceId": 7,
-    "ip": "192.0.2.44", "path": "/wp-login.php", "query": "token=s3cr3t-query",
-    "originalRequestURL": "https://cloud.example.com/wp-login.php?token=s3cr3t-url",
-    "headers": "{\"cookie\":\"s3cr3t-cookie\"}"}}'';
-  batch = id: writeText "batch.json" "[${row id}]";
 in
 testers.runNixOSTest {
   name = "oversight";
@@ -56,8 +53,8 @@ testers.runNixOSTest {
       settings = {
         role = "hub";
         sources = [
-          { type = "pangolinWebhook"; id = "pangolin"; listen = "127.0.0.1:9872";
-            tokenFile = "/run/secrets/token"; dbPath = "${dbDir}/db.sqlite"; }
+          { type = "pangolinLogs"; id = "pangolin"; dbPath = "${dbDir}/db.sqlite"; intervalSecs = 1; }
+          { type = "pangolinStatus"; id = "status"; dbPath = "${dbDir}/db.sqlite"; intervalSecs = 1; }
           { type = "pangolinClients"; id = "clients"; dbPath = "${dbDir}/db.sqlite"; intervalSecs = 1; }
         ];
       };
@@ -67,33 +64,44 @@ testers.runNixOSTest {
   testScript = ''
     import json
 
-    def send(batch):
-        machine.succeed(f"curl -sSf -H 'Authorization: Bearer dev-token' --data-binary @{batch} ${webhook}")
+    def run_sql(path):
+        machine.succeed(f"cp {path} /run/sql.new && mv /run/sql.new /run/sql")
+        machine.wait_until_succeeds("! test -e /run/sql")
 
     def events(args=""):
         out = machine.succeed(f"runuser -u alice -- oversight events --json {args}")
         return [json.loads(line) for line in out.splitlines()]
 
     machine.wait_for_unit("oversight.service")
-    machine.wait_for_open_port(9872)
+    machine.wait_until_succeeds("runuser -u alice -- oversight status")
 
-    with subtest("works before Pangolin's database exists"):
+    with subtest("waits for Pangolin's database"):
         machine.fail("test -e ${dbDir}")
-        send("${batch 1}")
         # Long enough for the helper to exit and be started again several times
         machine.sleep(35)
-        assert events()[0]["target"] == {"type": "resource", "id": "7"}, events()
         machine.succeed("systemctl is-active oversight.service oversight-pangolin-db.socket")
+        assert machine.succeed("systemctl show -P NRestarts oversight.service").strip() == "0"
+        assert events() == [], events()
 
-    with subtest("names and online clients come through the helper"):
+    with subtest("logs, status and online clients come through the helper"):
         machine.succeed("systemctl start fake-pangolin.service")
         machine.wait_for_file("${dbDir}/db.sqlite-shm")
-        machine.wait_until_succeeds("journalctl -u oversight | grep 'starting point'")
-        send("${batch 2}")
-        assert machine.succeed("systemctl show -P NRestarts oversight.service").strip() == "0"
-        assert events("-n 1")[0]["target"]["name"] == "Cloud", events("-n 1")
+        machine.wait_until_succeeds("journalctl -u oversight | grep 'starting request logs'")
+        machine.wait_until_succeeds("journalctl -u oversight | grep 'starting at status row'")
+        run_sql("${fixtures}/pangolin-rows.sql")
+        # Rows are committed one by one, so a table read just before its rows waits for the next poll
+        machine.wait_until_succeeds("runuser -u alice -- oversight events --json --source pangolin | jq -s -e 'length == 5'")
+        assert events("--action request.denied")[0]["target"]["name"] == "Cloud", events()
+        machine.succeed("echo \"INSERT INTO statusHistory (entityType, entityId, orgId, status, timestamp) "
+          "VALUES ('site', 42, 'org-1', 'offline', strftime('%s', 'now'));\" > /tmp/offline.sql")
+        run_sql("/tmp/offline.sql")
+        machine.wait_until_succeeds("runuser -u alice -- oversight events --json --action site.offline | grep -q homelab")
+        machine.succeed("runuser -u alice -- oversight checks --json | jq -e "
+          "'.[0].checks[] | select(.id == \"site.42\") | .status == \"crit\"' >&2")
         machine.succeed("touch /run/client-online")
         machine.wait_until_succeeds("runuser -u alice -- oversight events --json --action client.connect | grep alice-laptop")
+        run_sql("${secretRow}")
+        machine.wait_until_succeeds("runuser -u alice -- oversight events --json --action request.denied | jq -s -e 'length == 2'")
 
     with subtest("credentials are never stored"):
         dump = machine.succeed("runuser -u alice -- oversight events --json; "
@@ -167,8 +175,8 @@ testers.runNixOSTest {
 
     with subtest("checks"):
         machine.succeed("runuser -u alice -- oversight checks --json | jq -e "
-          "'[.[0].checks[] | select(.id == \"source.pangolin\" or .id == \"source.clients\" or .id == \"store.size\" "
-          "or .id == \"disk.data\") | .status] | length == 4 and (map(. == \"ok\") | all)' >&2")
+          "'[.[0].checks[] | select(.id == \"source.pangolin\" or .id == \"source.status\" or .id == \"source.clients\" "
+          "or .id == \"store.size\" or .id == \"disk.data\") | .status] | length == 5 and (map(. == \"ok\") | all)' >&2")
 
     with subtest("Pangolin restarts"):
         machine.succeed("systemctl stop fake-pangolin.service; rm /run/client-online")
@@ -181,11 +189,10 @@ testers.runNixOSTest {
         machine.succeed("systemctl stop oversight.service")
         machine.succeed("chown -R root:root /var/lib/oversight; chmod 755 /var/lib/oversight; chmod 644 /var/lib/oversight/*")
         machine.succeed("systemctl start oversight.service")
-        machine.wait_for_open_port(9872)
         machine.wait_until_succeeds("runuser -u alice -- oversight status")
         assert len(events()) == before
-        send("${batch 3}")
-        assert len(events()) == before + 1
+        run_sql("${secretRow}")
+        machine.wait_until_succeeds(f"runuser -u alice -- oversight events --json | jq -s -e 'length == {before + 1}'")
         assert machine.succeed("stat -c '%a %U' /var/lib/oversight/events.db").split() == ["600", "oversight"]
 
     print(machine.succeed("systemd-analyze security --no-pager oversight.service oversight-pangolin-db.service | cat"))

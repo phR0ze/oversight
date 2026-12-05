@@ -179,7 +179,7 @@ mod tests {
 
         let store = Store::open(dir.path().join("events.db")).unwrap();
         let shutdown = CancellationToken::new();
-        let ctx = SourceContext { host: "vps-a".into(), store: store.clone(), shutdown: shutdown.clone() };
+        let ctx = SourceContext::new("vps-a", store.clone(), shutdown.clone());
         let source = Arc::new(PangolinClients::new(PangolinClientsSource {
             id: "clients".into(),
             db_path: Some(db.clone()),

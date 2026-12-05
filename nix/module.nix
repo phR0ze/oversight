@@ -7,12 +7,12 @@
 #
 # The agent runs as its own user without any capabilities, in a read-only system, and can write
 # only to its own state. What else it needs is handed to it:
-# - Secrets: each source's `tokenFile` is read by systemd and passed on as a credential, so it can
-#   stay readable by root only.
 # - Pangolin's database: sources keep naming it with `dbPath`, but the agent has no access to it. A
-#   second service, `oversight-pangolin-db`, reads it and answers just the agent's lookups over a
-#   socket only the agent may use. It may read any file but sees only that database's directory,
-#   read-only, and has no network.
+#   second service, `oversight-pangolin-db`, reads it and answers just the agent's fixed questions
+#   (names, online clients, new log and status rows) over a socket only the agent may use. It may
+#   read any file but sees only that database's directory, read-only, and has no network.
+# - Secrets: a webhook source's `tokenFile` is read by systemd and passed on as a credential, so it
+#   can stay readable by root only.
 #
 # Members of `group` can query the agent through its socket, e.g. `oversight events`.
 #
@@ -23,8 +23,9 @@
 #   settings = {
 #     role = "hub";
 #     sources = [
-#       { type = "pangolinWebhook"; id = "pangolin"; listen = "192.168.10.1:9872";
-#         tokenFile = config.sops.secrets."oversight/pangolinToken".path;
+#       { type = "pangolinLogs"; id = "pangolin";
+#         dbPath = "/var/lib/pangolin/config/db/db.sqlite"; }
+#       { type = "pangolinStatus"; id = "pangolin-status";
 #         dbPath = "/var/lib/pangolin/config/db/db.sqlite"; }
 #       { type = "pangolinClients"; id = "pangolin-clients";
 #         dbPath = "/var/lib/pangolin/config/db/db.sqlite"; }
@@ -32,8 +33,8 @@
 #   };
 # };
 # ```
-# Webhooks must listen on a port from 1024 up, as the agent may not bind lower ones. Opening the webhook's port to the sender (e.g. only from the Pangolin container) is left to the
-# host's firewall configuration.
+# A `pangolinWebhook` source (superseded by `pangolinLogs`) must listen on a port from 1024 up, as
+# the agent may not bind lower ones; opening it to the sender is left to the host's firewall.
 #---------------------------------------------------------------------------------------------------
 { self }:
 { config, lib, pkgs, ... }:
@@ -200,8 +201,8 @@ in
     systemd.services.oversight = {
       description = "oversight agent";
       wantedBy = [ "multi-user.target" ];
-      # Not in the boot path's way: webhooks bind with IP_FREEBIND, so the agent needs no network
-      # to start, and sources retry on their own
+      # Not in the boot path's way: sources retry on their own, and webhooks bind with IP_FREEBIND,
+      # so the agent needs no network to start
       serviceConfig = sandbox // {
         ExecStart = "${cfg.package}/bin/oversight agent --config ${configFile}";
         Restart = "always";

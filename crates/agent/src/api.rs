@@ -86,7 +86,9 @@ async fn checks(State(s): State<ApiState>) -> Json<Vec<HostChecks>> {
 }
 
 async fn manifest(State(s): State<ApiState>) -> Json<Vec<HostManifest>> {
-    Json(vec![HostManifest { host: s.host, checks: s.manifest }])
+    let mut checks = s.manifest;
+    checks.extend(s.checks.live().specs());
+    Json(vec![HostManifest { host: s.host, checks }])
 }
 
 /// Server-Sent Events: one `event` message per event, its `id` the event's sequence number, and

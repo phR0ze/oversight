@@ -61,10 +61,10 @@ One binary with two roles.
                           (store-and-forward queue)
 ```
 
-| Role | Runs on | Responsibilities |
-|---|---|---|
-| **hub** | publicly reachable hosts (VPS) | collect its own events, store events from every host, serve clients, watch its peer and all edges, replicate with the other hub |
-| **edge** | hosts behind NAT (homelab, other fleet machines) | collect its own events, push them outbound to *both* hubs, queue locally while no hub is reachable |
+| Role     | Runs on                                          | Responsibilities                                                                                                                |
+| -------- | ------------------------------------------------ | ------------------------------------------------------------------------------------------------------------------------------- |
+| **hub**  | publicly reachable hosts (VPS)                   | collect its own events, store events from every host, serve clients, watch its peer and all edges, replicate with the other hub |
+| **edge** | hosts behind NAT (homelab, other fleet machines) | collect its own events, push them outbound to *both* hubs, queue locally while no hub is reachable                              |
 
 - **No central server.** Every agent serves its own data; hubs additionally serve the fleet's.
 - **Clients talk to hubs only.** Either hub answers for the whole fleet; the client fails over
@@ -91,18 +91,18 @@ One binary with two roles.
 The system must not depend on the thing it watches to report that thing's death. Three concerns are
 kept separate:
 
-| Concern | Purpose | Must survive |
-|---|---|---|
-| alert delivery | wake the user now | loss of either hub |
-| rich view | history, graphs, drill-in | loss of one hub (degraded is fine) |
-| dead-man's switch | notice when nothing is talking | loss of both hubs |
+| Concern           | Purpose                        | Must survive                       |
+| ----------------- | ------------------------------ | ---------------------------------- |
+| alert delivery    | wake the user now              | loss of either hub                 |
+| rich view         | history, graphs, drill-in      | loss of one hub (degraded is fine) |
+| dead-man's switch | notice when nothing is talking | loss of both hubs                  |
 
-| Failure | Outcome |
-|---|---|
-| one hub dies | clients fail over to the other hub, which reports the first one silent |
-| both hubs die | the client notices its connection is gone and raises a local alert |
-| client offline | the client checks its own connectivity first, so this isn't reported as hubs down |
-| edge fails during a total hub outage | **accepted gap**: delivered late, once a hub returns, from the edge's queue |
+| Failure                              | Outcome                                                                           |
+| ------------------------------------ | --------------------------------------------------------------------------------- |
+| one hub dies                         | clients fail over to the other hub, which reports the first one silent            |
+| both hubs die                        | the client notices its connection is gone and raises a local alert                |
+| client offline                       | the client checks its own connectivity first, so this isn't reported as hubs down |
+| edge fails during a total hub outage | **accepted gap**: delivered late, once a hub returns, from the edge's queue       |
 
 Hubs should run with different providers or regions where possible. An optional external check-in
 (e.g. a free heartbeat service) can cover a simultaneous outage of both hubs.
@@ -114,118 +114,194 @@ monitored; otherwise a broken proxy would lock the user out of the tool used to 
 
 ```
  Sources ──► Normalize ──► Enrich ──► Event bus ──┬─► Store (SQLite)
- webhook       to the       names,                ├─► Check state (ok/warn/crit)
+ SQLite read   to the       names,                ├─► Check state (ok/warn/crit)
  journal       internal     geo                   ├─► Replicate (edge → hubs, hub ↔ hub)
  file tail     event                              └─► Live stream (clients)
  command poll  format
- D-Bus, SQLite
- probes, exec
+ D-Bus, API
+ probes, exec, webhook
 ```
 
 Each source implements a `Source` trait (`id()`, `run(ctx, tx)`) and keeps a **checkpoint**, so a
 restart resumes where it left off instead of re-reading or losing data. Nix declares which sources
 run and with which parameters.
 
-| Source | Mechanism | Example uses |
-|---|---|---|
-| webhook | an HTTP route per source, each with its own bearer token | Pangolin event streaming, generic NDJSON in the internal format |
-| journal | native `sd-journal` or `journalctl -o json -f --after-cursor`, cursor saved | sshd, firewall/geo-block drops, kernel messages |
-| D-Bus | subscription to systemd unit state changes | failed units, instantly instead of polling |
-| file tail | inode + offset saved, handles rotation | reverse proxy access and WAF logs |
-| command poll | run a declared command, parse JSON, diff against the last snapshot, emit changes | `cscli … -o json`, `podman ps --format json`, `smartctl -j` |
-| SQLite read | read-only queries against another application's database | Pangolin client online state |
-| probe | internal timers | CPU, memory, disk, load, peer heartbeats, public IP, certificate expiry |
-| exec plugin | a declared command printing NDJSON already in the internal format | custom collectors without recompiling the agent |
+| Source       | Mechanism                                                                        | Example uses                                                            |
+| ------------ | -------------------------------------------------------------------------------- | ----------------------------------------------------------------------- |
+| SQLite read  | read-only queries against another application's database                         | Pangolin audit logs, status history and client online state             |
+| journal      | native `sd-journal` or `journalctl -o json -f --after-cursor`, cursor saved      | sshd, firewall/geo-block drops, kernel messages                         |
+| D-Bus        | subscription to systemd unit state changes                                       | failed units, instantly instead of polling                              |
+| file tail    | inode + offset saved, handles rotation                                           | reverse proxy access and WAF logs                                       |
+| command poll | run a declared command, parse JSON, diff against the last snapshot, emit changes | `cscli … -o json`, `podman ps --format json`, `smartctl -j`             |
+| API poll     | an application's local HTTP API, with a cursor where it has one                  | the CrowdSec local API's decision stream                                |
+| probe        | internal timers                                                                  | CPU, memory, disk, load, peer heartbeats, public IP, certificate expiry |
+| exec plugin  | a declared command printing NDJSON already in the internal format                | custom collectors without recompiling the agent                         |
+| webhook      | an HTTP route per source, each with its own bearer token                         | only for senders that can't be read any other way; none in v1           |
 
 Rules:
+- **Pull rather than receive.** When what a source watches can be read (a database, a local API,
+  a log), the agent reads it instead of opening a listener for pushes: nothing to authenticate, no
+  port or firewall rule, and after downtime it catches up from the application's own record. Nothing
+  in the Pangolin stack needs a webhook: Pangolin's audit logs and status changes are in its
+  database, CrowdSec has a local API, Traefik writes access logs and Gerbil's tunnels show up as
+  Pangolin site status.
 - **Commands come only from configuration as absolute store paths**, never as shell strings. The
   agent must not become a way to run arbitrary commands.
 - **Prefer an API over parsing CLI output** when one exists (e.g. the CrowdSec local API over
   `cscli`).
-- **Persist before acknowledging.** A webhook request gets its 2xx only after its events are
-  committed, since senders like Pangolin don't replay history.
+- **Commit with the checkpoint.** A source's events and its new position commit in one write, so a
+  restart neither loses nor repeats anything. A webhook answers 2xx only after that commit.
 - **Summarize high-volume input at ingest.** Not every proxied request is an event; denied or
   suspicious ones are, everything else becomes counters. What anyone on the internet can trigger
   is capped, so it can't push out the rest.
 - **Redact before storing**, see [Redaction](#redaction).
 
-### Pangolin event streaming
+### Pangolin's database
 
-Behavior of Pangolin's event streaming (Enterprise Edition), as read from the upstream source at
-tag `1.26.0`. That code is under Pangolin's commercial license: it was read to understand the
-behavior only, and none of it is copied here.
+**Decision: Oversight reads Pangolin's SQLite database instead of receiving its webhooks.**
+Pangolin's event streaming (Enterprise Edition) is itself a poll of its audit-log tables, sending
+the new rows of each table every 30 seconds, and its alert rules fire from the same status changes
+it records in a table. Reading those tables directly gives the same rows, in every edition, with:
+- no listener, token, firewall rule or Pangolin-side destination to set up;
+- no loss after downtime: event streaming drops a backlog older than 24 hours, while the tables
+  keep rows for the organization's log retention setting;
+- no duplicates or gap detection, since each row is read once past a stored position;
+- one place for the logs Pangolin can't stream, should they be wanted later.
 
-- **Several destinations, independent of each other.** Delivery positions are stored per
-  destination and log type, and failure state is kept per destination. Creating a destination has
-  no count limit. One destination being down doesn't hold up another.
-- **At-least-once delivery.** Pangolin polls its audit tables every 30 seconds and sends batches of
-  up to 250 rows. Its stored position only advances after a batch is accepted. A timeout (30 s),
-  network error or any non-2xx response counts as a failure, and the same batch is sent again
-  later.
-- **Back-off.** After consecutive failures it waits 1, 2, 5, 10, then 30 minutes between attempts.
-  So a receiver that is down for about 10 minutes gets its backlog roughly 18 minutes after the
-  first failure. The back-off state is kept in memory and resets when Pangolin restarts; the
-  delivery position survives restarts.
-- **Backlog discarded after 24 hours.** If a destination keeps failing for 24 hours, Pangolin skips
-  it to the newest row, drops everything in between, and logs a warning.
-- **New destinations start at the newest row.** History is never replayed.
-- **Each event carries its source row ID** (`data.id`), an auto-increment key per log table.
+Costs, accepted: it depends on Pangolin's internal schema (as did event streaming, whose payload
+is the raw row), it needs Pangolin's SQLite backend (a Postgres install would need the webhook),
+and the helper below reads more than names.
 
-Requirements this puts on the agent's Pangolin webhook source:
-- **Commit before acknowledging** (already a pipeline rule). A non-2xx response makes Pangolin
-  resend, so a failed commit should return an error, not 200.
-- **Answer well within 30 seconds**, or Pangolin treats the batch as failed and resends it.
-- **Remove duplicates.** At-least-once delivery means the same row can arrive twice, for example
-  after a lost response or a timeout. The event fingerprint is
-  `<host>/<source id>/<org>/<log type>/<row id>`, and inserting an existing fingerprint is a no-op.
-- **Detect gaps.** Row IDs per log table are sequential, so a jump in IDs after an agent outage of
-  more than 24 hours means Pangolin dropped events. The agent raises a `stream.gap` event (category
-  `system`, severity `warn`) so the loss is visible. Row IDs are shared by all of a Pangolin
-  instance's organizations, so with more than one organization the IDs a destination sees skip
-  legitimately; the source's `detectGaps` option turns this off for such hosts.
-- **Positions.** The last row ID seen per organization and log type is kept in the source's
-  checkpoint, committed with each batch, even with `detectGaps` off, since counting allowed
-  requests depends on it.
+Every Pangolin source reaches the database the same way. **The agent doesn't open it itself**
+(`dbSocket`): it also holds password hashes and sessions, and writing to it decides who may log in.
+`oversight pangolin-db`, a separate process without network access, answers fixed questions over a
+Unix socket only the agent may use: names for given IDs, the clients online now, the rows of one of
+the four audit-log tables or `statusHistory` after a given row ID (at most 500), and the latest
+status of each site, resource and health check. Table names come from a fixed list, never from the
+request. The database is in WAL mode, but SQLite can read it without write access as long as
+Pangolin has it open, since the `-shm` and `-wal` files then exist. While Pangolin is stopped, reads
+fail and are retried. `dbPath`, where the agent opens the file itself, remains for setups without
+the helper.
+
+Row IDs are SQLite auto-increment keys assigned in commit order (SQLite has one writer), so a row
+never appears behind a position already read.
+
+### Pangolin audit logs
+
+The `pangolinLogs` source reads Pangolin's four audit-log tables, `accessAuditLog`,
+`actionAuditLog`, `connectionAuditLog` and `requestAuditLog`, as rows of the log types `access`,
+`action`, `connection` and `request`, the names event streaming uses.
+
+- **Poll** every `intervalSecs` (default 10), each table in turn, 250 rows at a time until it has
+  caught up. Each batch's events and the table's new position commit together.
+- **Positions.** The last row ID read from each table is the checkpoint. The first run starts every
+  table at its newest row: history isn't imported. A table whose IDs went backwards (Pangolin's
+  database replaced) restarts at its newest row, with a warning.
+- **Taking over from the webhook.** A `pangolinWebhook` checkpoint under the same source ID is read
+  as positions (the highest per log type), so switching a source's `type` resumes where its stream
+  left off. The fingerprint `<host>/<source id>/<org>/<log type>/<row id>` is the same for both, so
+  a row seen by both is stored once.
 - **Cap denied requests.** At most `maxDeniedPerHour` (default 1000) are stored as events per hour
   of row time. The rest are only counted, and a `request.flood` event (category `security`,
-  severity `warn`) marks the hour. How many were stored per hour is part of the checkpoint (for 48
-  hours), so a redelivery is neither stored nor counted twice.
-- **Authenticate first.** The token is checked before any of the body is read. The listener takes
-  at most 64 connections, 5 seconds for headers, 30 seconds and one request per connection.
-  Rejected tokens are logged at most once a minute.
+  severity `warn`) marks the hour.
 - **Store only what became events.** The stored payload holds a batch's redacted rows without
-  allowed requests and those over the cap. It's no longer byte for byte what was received.
-- **Bind before the address exists.** The webhook usually listens on the container bridge's
-  gateway address, which only exists once podman creates the bridge. It binds with
-  `IP_FREEBIND`, so the agent never waits for the container stack.
+  allowed requests and those over the cap.
+- **Names** of users, clients and resources come from the same database; without them events carry
+  IDs only.
 
-How the webhook source maps Pangolin's log types (implemented in
-`crates/sources/src/pangolin/webhook.rs`):
+How rows map to events (implemented in `crates/sources/src/pangolin/audit.rs`, shared with the
+webhook):
 
-| Log type | category | action | outcome | severity | actor / target |
-|---|---|---|---|---|---|
-| `access` | `auth` | `access` | success if allowed | `notice` allowed, `warn` denied | user or API key / resource |
-| `connection` | `network` | `connection` | success | `info` | client (user in attrs) / private resource |
-| `action` | `config` | `admin.<action>` | success | `notice` | user or API key |
-| `request`, denied | `security` | `request.denied` | failure | `info` | user if any / resource; counted only over the hourly cap |
-| `request`, allowed | no event (high volume, not security events): counted in the rollups as `network` / `request.allowed` / `success` / `debug`. Only rows past the stored position are counted, so a redelivery isn't counted twice | | | | |
-| anything else | `pangolin` | the log type | unknown | `info` | the whole row kept in `attrs.data` |
+| Log type           | category                                                                                                                        | action           | outcome            | severity                        | actor / target                                           |
+| ------------------ | ------------------------------------------------------------------------------------------------------------------------------- | ---------------- | ------------------ | ------------------------------- | -------------------------------------------------------- |
+| `access`           | `auth`                                                                                                                          | `access`         | success if allowed | `notice` allowed, `warn` denied | user or API key / resource                               |
+| `connection`       | `network`                                                                                                                       | `connection`     | success            | `info`                          | client (user in attrs) / private resource                |
+| `action`           | `config`                                                                                                                        | `admin.<action>` | success            | `notice`                        | user or API key                                          |
+| `request`, denied  | `security`                                                                                                                      | `request.denied` | failure            | `info`                          | user if any / resource; counted only over the hourly cap |
+| `request`, allowed | no event (high volume, not security events): counted once in the rollups as `network` / `request.allowed` / `success` / `debug` |                  |                    |                                 |                                                          |
+| anything else      | `pangolin`                                                                                                                      | the log type     | unknown            | `info`                          | the whole row kept in `attrs.data`                       |
 
-Names (users, clients, resources) are looked up read-only in Pangolin's database; without it events
-carry IDs only. **The agent doesn't open that database itself** (`dbSocket`): it also holds password
-hashes and sessions, and writing to it decides who may log in. `oversight pangolin-db`, a separate
-process without network access, answers two fixed questions over a Unix socket only the agent may
-use: names for given IDs, and the clients online now. The database is in WAL mode, but SQLite can
-read it without write access as long as Pangolin has it open, since the `-shm` and `-wal` files then
-exist. While Pangolin is stopped, lookups fail and are retried. `dbPath`, where the agent opens the
-file itself, remains for setups without the helper.
+Pangolin's own request log currently leaves the `headers` and `query` columns empty, but it keeps
+the full original URL and free-form `metadata`. Pangolin's SSH and AI session logs aren't read (see
+[After v1](#after-v1)).
 
-Pangolin's own request log currently leaves the `headers` and `query` columns empty, but it streams
-the full original URL and free-form `metadata`.
+The client-connect source (`pangolinClients`) polls the `online` flag of Pangolin's `clients` table
+(Pangolin records no event for it) and emits `client.connect` (`notice`) and `client.disconnect`
+(`info`). The set of online clients is its checkpoint; the first run records it without emitting
+events.
 
-The client-connect source polls the `online` flag of Pangolin's `clients` table (Pangolin has no
-event for it) and emits `client.connect` (`notice`) and `client.disconnect` (`info`). The set of
-online clients is its checkpoint; the first run records it without emitting events.
+### Pangolin event streaming (superseded)
+
+The `pangolinWebhook` source received Pangolin's event streaming until `pangolinLogs` replaced it.
+It stays until `pangolinLogs` is verified on the Pangolin VPS (M2.3), then it's removed. Pangolin's
+behavior, as read from the upstream source at tag `1.26.0` (under Pangolin's commercial license,
+read to understand the behavior only, none of it copied):
+- **At-least-once delivery**: every 30 seconds, batches of up to 250 rows per destination and log
+  type; a timeout (30 s), network error or non-2xx response resends the batch later.
+- **Back-off** of 1, 2, 5, 10, then 30 minutes after consecutive failures, kept in memory.
+- **Backlog discarded after 24 hours** of failures; new destinations start at the newest row.
+
+What the source does about it: commits before answering 2xx, removes duplicates by fingerprint,
+raises a `stream.gap` event (`warn`) when row IDs jump between batches (`detectGaps`, off for hosts
+with several organizations, whose IDs skip legitimately), checks the token before reading the body
+(at most 64 connections, 5 seconds for headers, 30 in all, one request each) and binds with
+`IP_FREEBIND` so it can listen on a container bridge's address before the bridge exists.
+
+### Pangolin status changes
+
+Pangolin tracks the state of sites (a Newt tunnel online or offline), resources (healthy, degraded
+or unhealthy, from their targets' health checks) and standalone health checks. Its behavior, as read
+from the upstream source at tag `1.27.2` (the alert code is under Pangolin's commercial license and
+was read only to understand the behavior):
+
+- **Every change is a row in `statusHistory`**, in every edition: an auto-increment `id`,
+  `entityType` (`site`, `resource`, `health_check`), `entityId`, `orgId`, `status` and `timestamp`
+  (Unix seconds). For health checks `entityId` is the `targetHealthCheckId`. Pangolin writes the row
+  first, then runs the org's alert rules. The table exists since `1.18` and nothing prunes it.
+- **A site going offline also marks its health checks unhealthy**, so one outage gives a
+  `site.offline` and a `health_check.unhealthy` per check behind that site.
+- **Alert rules** (Enterprise Edition) turn changes into email or webhook actions. A webhook action
+  sends one `{event, timestamp, status, data}` object per change, with bearer, basic, custom-header
+  or no authentication, and an optional body template.
+- **Alert webhooks are best effort.** Three attempts, 15 seconds each, 0.5 then 1 second apart.
+  After that the alert is dropped, so a receiver that is restarting misses it.
+- **The cooldown is per rule, not per entity.** While a rule cools down (`cooldownSeconds`), changes
+  to every entity it covers are skipped, not delayed.
+- **Only toggle events carry the entity's ID.** `site_offline`, `resource_unhealthy`,
+  `health_check_healthy` and the like carry the name only. `site_toggle`, `resource_toggle` and
+  `health_check_toggle` add the ID and `status`.
+
+**Decision: poll `statusHistory`; alert rules aren't used.** The `pangolinStatus` source reads the
+rows after its checkpoint through the `pangolin-db` helper, like the audit logs. That gives every
+change once, with a row ID, in every edition, including changes made while the agent was down.
+Alert-rule webhooks were rejected as an input: with no ID on most events, a cooldown that drops
+changes and no redelivery, they would be a lossy copy of the table. Using them only to trigger an
+immediate read was rejected too: it would save at most one poll interval, at the cost of a second
+listener, token, firewall rule and three alert rules to maintain in Pangolin. It can be added later
+without changing the source.
+
+Source behavior:
+- **Poll** every `intervalSecs` (default 10) for up to 500 rows after the checkpoint, oldest first.
+  Each poll is one indexed read through the helper. Events and the new checkpoint commit in one
+  batch. The first run starts at the newest row without emitting events, and a table whose IDs
+  went backwards restarts there.
+- **Fingerprint** `<host>/<source id>/status/<row id>`.
+- **Checks**, one per entity seen (see [Checks and manifest](#checks-and-manifest)), seeded at start
+  from each entity's latest row, so unlike the other checks they don't restart at `unknown`.
+
+| `entityType`   | `status`    | category   | action                   | outcome | severity |
+| -------------- | ----------- | ---------- | ------------------------ | ------- | -------- |
+| `site`         | `offline`   | `network`  | `site.offline`           | failure | `crit`   |
+| `site`         | `online`    | `network`  | `site.online`            | success | `notice` |
+| `resource`     | `unhealthy` | `service`  | `resource.unhealthy`     | failure | `warn`   |
+| `resource`     | `degraded`  | `service`  | `resource.degraded`      | failure | `warn`   |
+| `resource`     | `healthy`   | `service`  | `resource.healthy`       | success | `notice` |
+| `health_check` | `unhealthy` | `service`  | `health_check.unhealthy` | failure | `warn`   |
+| `health_check` | `healthy`   | `service`  | `health_check.healthy`   | success | `notice` |
+| anything else  | any         | `pangolin` | `<entityType>.<status>`  | unknown | `info`   |
+
+The target is the entity (`site`, `resource` or `health_check`), named from Pangolin's `sites`,
+`resources` and `targetHealthCheck` tables. Nothing needs configuring on the Pangolin side.
 
 ## Event model
 
@@ -239,23 +315,23 @@ Three kinds of data, stored and queried differently:
 
 Field names borrow from the Elastic Common Schema (ECS) where it has a suitable vocabulary.
 
-| Field | Description |
-|---|---|
-| `id` | UUIDv7: time-ordered, globally unique |
-| `ts`, `recv` | when it happened, when the agent received it |
-| `host` | originating host |
-| `source` | the ID of the source that produced it, from the config, e.g. `pangolin` |
-| `category` | `auth`, `network`, `security`, `service`, `backup`, `system`, `config` |
-| `action` | e.g. `login`, `client.connect`, `ban`, `unit.failed`, `backup.completed` |
-| `outcome` | `success`, `failure`, `unknown` |
-| `severity` | `debug`, `info`, `notice`, `warn`, `crit` |
-| `actor` | `{type: user \| ip \| client \| apikey, id, name}` |
-| `target` | `{type: resource \| unit \| container \| backup, id, name}` |
-| `origin` | `{ip, country, asn}` |
-| `attrs` | fields specific to the kind of event (JSON) |
-| `raw_ref` | reference to the original payload, stored separately |
-| `fingerprint` | deduplication key |
-| `sig` | **reserved** for a future origin signature, see [Security](#security) |
+| Field         | Description                                                                         |
+| ------------- | ----------------------------------------------------------------------------------- |
+| `id`          | UUIDv7: time-ordered, globally unique                                               |
+| `ts`, `recv`  | when it happened, when the agent received it                                        |
+| `host`        | originating host                                                                    |
+| `source`      | the ID of the source that produced it, from the config, e.g. `pangolin`             |
+| `category`    | `auth`, `network`, `security`, `service`, `backup`, `system`, `config`              |
+| `action`      | e.g. `login`, `client.connect`, `ban`, `unit.failed`, `backup.completed`            |
+| `outcome`     | `success`, `failure`, `unknown`                                                     |
+| `severity`    | `debug`, `info`, `notice`, `warn`, `crit`                                           |
+| `actor`       | `{type: user \| ip \| client \| apikey, id, name}`                                  |
+| `target`      | `{type: resource \| site \| health_check \| unit \| container \| backup, id, name}` |
+| `origin`      | `{ip, country, asn}`                                                                |
+| `attrs`       | fields specific to the kind of event (JSON)                                         |
+| `raw_ref`     | reference to the original payload, stored separately                                |
+| `fingerprint` | deduplication key                                                                   |
+| `sig`         | **reserved** for a future origin signature, see [Security](#security)               |
 
 In JSON, empty optional fields are left out, and `category` keeps values it doesn't know (e.g. from
 a newer agent) as plain strings. `source` is the config's source ID, e.g. `pangolin`,
@@ -270,8 +346,9 @@ A check has `id`, `kind`, `status` (`ok`, `warn`, `crit`, `unknown`), `since`, `
 `metrics`, e.g. `backup.<service>`, `container.<name>`, `crowdsec.decisions`, `pangolin.access`,
 `disk./var/lib`, `smart.sda`.
 
-Each agent publishes a **manifest** of the checks it runs. Clients build each host's view from it,
-so a new kind of host needs no client changes.
+Each agent publishes a **manifest** of the checks it runs, including those its sources add as they
+find what they watch (e.g. a Pangolin site). Clients build each host's view from it, so a new kind
+of host needs no client changes.
 
 Until check sources exist (after v1), the checks describe the agent's own sources. Their state is
 kept in memory, so after a restart every source starts at `unknown` again.
@@ -279,6 +356,10 @@ kept in memory, so after a restart every source starts at `unknown` again.
   `crit` while it is failing and being restarted, with the error in `detail`.
 - `stream.<id>` (kind `stream`), for a Pangolin webhook with `detectGaps`: `warn` for 24 hours
   after a `stream.gap` event, `ok` otherwise.
+- `site.<id>`, `resource.<id>`, `health_check.<id>` (kinds `site`, `resource`, `health_check`),
+  from a `pangolinStatus` source, with the entity's name in `detail`: `ok` online or healthy, `warn`
+  degraded, `crit` offline or unhealthy, `unknown` otherwise. Seeded from Pangolin at start; one
+  deleted in Pangolin stays until the agent restarts.
 - `store.size` (kind `store`): `warn` for 24 hours after a `store.trimmed` event (see
   [Retention defaults](#retention-defaults)), `ok` otherwise.
 - `disk.data` (kind `disk`): free space where the database lives. `warn` under 10% (at most 10 GiB),
@@ -332,15 +413,15 @@ SQLite in WAL mode, one store per agent (`events.db` in the data directory).
 
 Overridable per host in Nix.
 
-| Tier | hub | edge |
-|---|---|---|
-| raw payloads | 14 days | 14 days |
-| events | 1 year | 90 days (hubs keep a copy) |
-| metrics, raw samples | 48 hours | 48 hours |
-| metrics, 5-minute averages | 30 days | 30 days |
-| metrics, hourly averages | 1 year | 1 year |
-| rollups, per minute | 14 days | 14 days |
-| rollups, per hour | as events | as events |
+| Tier                       | hub       | edge                       |
+| -------------------------- | --------- | -------------------------- |
+| raw payloads               | 14 days   | 14 days                    |
+| events                     | 1 year    | 90 days (hubs keep a copy) |
+| metrics, raw samples       | 48 hours  | 48 hours                   |
+| metrics, 5-minute averages | 30 days   | 30 days                    |
+| metrics, hourly averages   | 1 year    | 1 year                     |
+| rollups, per minute        | 14 days   | 14 days                    |
+| rollups, per hour          | as events | as events                  |
 
 The agent's retention job runs a minute after startup and then daily. It deletes events by event
 time and raw payloads by receive time, a chunk of 2000 at a time through the writer so webhook
@@ -366,16 +447,16 @@ under `/v1`. Errors are `{"error": "..."}` with a non-2xx status; a query the ag
 `source`, `category`, `action`, `outcome`, `severity` (at or above), `ip` (origin), `actor` and
 `target` (name, else ID). Stats can't use the last three, since rollups don't keep them.
 
-| Endpoint | Purpose | Since |
-|---|---|---|
-| `GET /v1/health` | host name and agent version | M1 |
-| `GET /v1/events?<filters>&q&cursor&limit` | `{events, next_cursor, head_seq}`: newest first, at most 1000; `q` is full-text search | M1, M2 |
-| `GET /v1/events/{id}` | full detail plus raw payload; a unique ID prefix of at least 4 characters works (404 none, 409 several) | M1 |
-| `GET /v1/stats?<filters>&group_by&bucket` | graph data from the rollups | M2 |
-| `GET /v1/metrics/{series}?range` | resolution picked automatically from the range | M5 |
-| `GET /v1/checks` | current state of every check, per host | M2 |
-| `GET /v1/manifest` | checks each host runs | M2 |
-| `GET /v1/stream?<filters>&after` | live tail as Server-Sent Events | M2 |
+| Endpoint                                  | Purpose                                                                                                 | Since  |
+| ----------------------------------------- | ------------------------------------------------------------------------------------------------------- | ------ |
+| `GET /v1/health`                          | host name and agent version                                                                             | M1     |
+| `GET /v1/events?<filters>&q&cursor&limit` | `{events, next_cursor, head_seq}`: newest first, at most 1000; `q` is full-text search                  | M1, M2 |
+| `GET /v1/events/{id}`                     | full detail plus raw payload; a unique ID prefix of at least 4 characters works (404 none, 409 several) | M1     |
+| `GET /v1/stats?<filters>&group_by&bucket` | graph data from the rollups                                                                             | M2     |
+| `GET /v1/metrics/{series}?range`          | resolution picked automatically from the range                                                          | M5     |
+| `GET /v1/checks`                          | current state of every check, per host                                                                  | M2     |
+| `GET /v1/manifest`                        | checks each host runs                                                                                   | M2     |
+| `GET /v1/stream?<filters>&after`          | live tail as Server-Sent Events                                                                         | M2     |
 
 - **Paging** is by keyset: `next_cursor` is the last event's `<ts in ms>_<id>`, and clients treat
   it as opaque. It's absent on the last page. Pages only go back in time.
@@ -551,36 +632,36 @@ Everything except device enrollment is configured through NixOS modules.
 
 ## Platforms and distribution
 
-| | Linux | Android |
-|---|---|---|
-| agent | yes | no |
-| CLI | yes | no |
-| app | Flutter desktop, systemd user service | Flutter, Kotlin foreground service |
-| Rust targets | `x86_64-linux` | `aarch64-linux-android` (`armv7` optional) via `cargo-ndk` |
-| distribution | Nix package | reproducible APK from the flake, GitHub releases, installed with Obtainium |
+|              | Linux                                 | Android                                                                    |
+| ------------ | ------------------------------------- | -------------------------------------------------------------------------- |
+| agent        | yes                                   | no                                                                         |
+| CLI          | yes                                   | no                                                                         |
+| app          | Flutter desktop, systemd user service | Flutter, Kotlin foreground service                                         |
+| Rust targets | `x86_64-linux`                        | `aarch64-linux-android` (`armv7` optional) via `cargo-ndk`                 |
+| distribution | Nix package                           | reproducible APK from the flake, GitHub releases, installed with Obtainium |
 
 The APK signing keystore is kept out of the repository and backed up: losing it prevents updating
 existing installs.
 
 ## Crate layout
 
-| Crate | Contents |
-|---|---|
-| `core` | event, metric and check types; query and wire types; config schema |
-| `store` | SQLite schema and migrations, rollups, search, retention |
-| `sources` | one module per collector, each behind a feature flag |
-| `agent` | event bus, sinks, replication, API server |
-| `client` | API client shared by the CLI and the apps |
-| `cli` | the `oversight` binary (agent and client subcommands) |
-| `app/` | Flutter app (after v1) |
+| Crate     | Contents                                                           |
+| --------- | ------------------------------------------------------------------ |
+| `core`    | event, metric and check types; query and wire types; config schema |
+| `store`   | SQLite schema and migrations, rollups, search, retention           |
+| `sources` | one module per collector, each behind a feature flag               |
+| `agent`   | event bus, sinks, replication, API server                          |
+| `client`  | API client shared by the CLI and the apps                          |
+| `cli`     | the `oversight` binary (agent and client subcommands)              |
+| `app/`    | Flutter app (after v1)                                             |
 
 Parsers get golden tests on recorded sample inputs. Samples **must be scrubbed** of real addresses,
 domains and names before they are committed.
 
 ## Migration
 
-1. **First**: the Pangolin integration (event-streaming webhook receiver and client-connect polling)
-   moves into the agent.
+1. **First**: the Pangolin integration (audit logs, status changes and client connections, read from
+   Pangolin's database) moves into the agent.
 2. **Later**: existing host checks (failed units, containers, backups, image updates, public IP,
    security digest) move from shell scripts into agent sources.
 3. **Last**: the existing ntfy-based notifications are removed once the app has proven reliable.
@@ -605,7 +686,7 @@ configs correctly.
 
 ### M1: One agent with Pangolin data and a local CLI
 **Status: built** (v0.2.0), tested locally against a synthetic Pangolin batch. Done once verified
-on a staging VM with real Pangolin deliveries.
+on a staging VM or the Pangolin VPS (see M2.3) with real Pangolin deliveries.
 
 - `Source` trait with checkpoints.
 - Pangolin webhook source: event parsing, persist before acknowledging, read-only name lookups in
@@ -620,7 +701,7 @@ displays its full detail.
 
 ### M2: Query API, statistics and live stream
 **Status: built** (v0.3.0), tested locally with a synthetic week of events. Done once verified on
-the staging VM with a week of real Pangolin deliveries.
+the staging VM or the Pangolin VPS (see M2.3) with a week of real Pangolin deliveries.
 
 - Store schema version 2, migrated in place: sequence numbers, indexed generated columns, rollup
   tables, trigram full-text search, incremental auto-vacuum.
@@ -636,8 +717,8 @@ the staging VM with a week of real Pangolin deliveries.
 events.
 
 ### M2.1: Hardening
-**Status: built** (v0.4.0), tested locally and in a NixOS VM. Done once verified on the staging VM,
-together with M2.
+**Status: built** (v0.4.0), tested locally and in a NixOS VM. Done once verified on the staging VM
+(or the Pangolin VPS, see M2.3), together with M2.
 
 - The agent runs unprivileged; `oversight pangolin-db` helper for Pangolin's database.
 - Redaction before storing; stored payloads hold only rows that became events.
@@ -647,6 +728,36 @@ together with M2.
 - Private database files; SQLite with the fix for RUSTSEC-2026-0459; `just audit`, `just vm-test`.
 
 **Done when** the staging VM runs a week of real Pangolin deliveries on it.
+
+### M2.3: Pangolin from its database, verified on the Pangolin VPS
+**Status: built** (v0.5.0), tested locally and in a NixOS VM. Done once verified on the Pangolin
+VPS.
+
+Replaces the event streaming webhook with reads of Pangolin's database, adds status changes, then
+runs on the Pangolin VPS itself, alongside the existing receiver (see
+[Interim alerting](#interim-alerting)), before M3 starts.
+
+- `pangolinLogs` source: the four audit-log tables read through the helper, positions per table,
+  takes over a webhook checkpoint, mapped as in [Pangolin audit logs](#pangolin-audit-logs).
+- `pangolinStatus` source: `statusHistory` read the same way, mapped as in
+  [Pangolin status changes](#pangolin-status-changes).
+- Checks per site, resource and health check, seeded from Pangolin's latest state at start, and in
+  the manifest as they appear.
+- `pangolin-db` helper: rows of a fixed set of tables after an ID, latest status per entity, names
+  for sites and health checks.
+- Target types `site` and `health_check`.
+- `just run` polls a stand-in Pangolin database; `nix/test.nix` reads synthetic rows through the
+  helper in the VM.
+- On the VPS: `pangolinLogs`, `pangolinStatus` and `pangolinClients`, nothing to set up in Pangolin.
+- Once verified, the `pangolinWebhook` source is removed with its listener, token and firewall rule.
+
+**Done when**, on the Pangolin VPS:
+- a login through Pangolin shows in `oversight events` within `intervalSecs`, with names;
+- stopping a site's Newt shows `site.offline` within `intervalSecs` of Pangolin marking it offline,
+  and the site `crit` in `oversight checks`; starting it again shows `site.online` and `ok`;
+- a failing health check shows `health_check.unhealthy`;
+- logins and status changes made while the agent is stopped appear once after it starts;
+- the done-when checks of M1, M2 and M2.1 pass on the VPS too, which closes those milestones.
 
 ### M3: Remote access over mTLS
 - rustls (`ring`) mTLS listener on port 9873 (TLS 1.3, limits before authentication), hub identity
@@ -686,7 +797,8 @@ the edge's network produces a "silent" event, and its queued events arrive once 
 - Remaining sources: journal, D-Bus, `cscli`/CrowdSec API, file tail, backups, containers.
 - Origin signatures, raw-payload drill-in through the edge.
 - Terminal dashboard (`oversight tui`).
-- Cross-checking edge absence against the reverse-proxy tunnel's own connection status.
+- Cross-checking edge absence against the tunnel's own state (the `site.<id>` checks from M2.3).
+- Pangolin's SSH and AI session logs, read from Pangolin's database like the audit logs.
 
 ## Interim alerting
 
@@ -694,9 +806,9 @@ the edge's network produces a "silent" event, and its queued events arrive once 
 time.** v1 has no device delivery, and even once the app exists, the old path stays until the new
 one has proven reliable. Oversight contains no ntfy code.
 
-- **Pangolin events reach both receivers** through two event streaming destinations, the existing
-  receiver and the agent's webhook source. Pangolin keeps delivery state per destination, so the
-  two are independent (see [Pangolin event streaming](#pangolin-event-streaming)).
+- **Pangolin events reach both**: the existing receiver keeps its event streaming destination, and
+  the agent reads Pangolin's database (see [Pangolin's database](#pangolins-database)). Neither
+  affects the other.
 - **Existing host checks** are untouched until their own migration step.
 - **Cut-over** happens per source once the app has delivered reliably for a while, by removing the
   old receiver or check from the NixOS configuration.

@@ -3,10 +3,12 @@
 //! That database also holds password hashes and sessions, and whoever can write to it decides who
 //! may log in. So the agent, which listens on the network, is normally kept away from it: a
 //! separate `oversight pangolin-db` process without network access reads it and answers just the
-//! two questions the sources ask, over a Unix socket. Both are one line of JSON each way:
+//! questions the sources ask, over a Unix socket. Each is one line of JSON each way:
 //!
-//! - **names**: the names of given resources, clients and users
+//! - **names**: the names of given resources, sites, health checks, clients and users
 //! - **online**: the clients connected right now
+//! - **rows**: the rows of one of a fixed set of log tables after a given row ID, and the newest ID
+//! - **latest status**: the latest status of each site, resource and health check that still exists
 //!
 //! Pangolin runs its database in WAL mode. While Pangolin has it open, SQLite can read it without
 //! being able to write anything, sharing Pangolin's existing `-shm` file.
@@ -17,8 +19,10 @@ use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
+use rusqlite::types::ValueRef;
 use rusqlite::{Connection, OpenFlags, OptionalExtension};
 use serde::{Deserialize, Serialize};
+use serde_json::{Map, Value};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
 use super::clients::{Client, Online};
@@ -28,6 +32,15 @@ const MAX_MESSAGE: u64 = 4 * 1024 * 1024;
 
 /// Most IDs of one kind looked up for one batch
 const MAX_IDS: usize = 1000;
+
+/// Most rows returned for one request
+pub const MAX_ROWS: u32 = 500;
+
+/// Rows stop being added to an answer once it's this large, so it stays under [`MAX_MESSAGE`]
+const ROWS_BUDGET: usize = (MAX_MESSAGE / 2) as usize;
+
+/// Longest text value passed on; longer ones are cut, so no single row can outgrow an answer
+const MAX_TEXT: usize = 64 * 1024;
 
 /// Least time the helper runs before it exits over a missing database, so that being asked often
 /// doesn't make systemd start it over and over
@@ -44,11 +57,20 @@ pub struct Ids {
     pub site_resources: BTreeSet<i64>,
     pub clients: BTreeSet<i64>,
     pub users: BTreeSet<String>,
+    #[serde(default)]
+    pub sites: BTreeSet<i64>,
+    #[serde(default)]
+    pub health_checks: BTreeSet<i64>,
 }
 
 impl Ids {
     pub fn is_empty(&self) -> bool {
-        self.resources.is_empty() && self.site_resources.is_empty() && self.clients.is_empty() && self.users.is_empty()
+        self.resources.is_empty()
+            && self.site_resources.is_empty()
+            && self.clients.is_empty()
+            && self.users.is_empty()
+            && self.sites.is_empty()
+            && self.health_checks.is_empty()
     }
 }
 
@@ -67,6 +89,10 @@ pub struct Names {
     pub site_resources: BTreeMap<i64, String>,
     pub clients: BTreeMap<i64, String>,
     pub users: BTreeMap<String, String>,
+    #[serde(default)]
+    pub sites: BTreeMap<i64, String>,
+    #[serde(default)]
+    pub health_checks: BTreeMap<i64, String>,
 }
 
 impl Names {
@@ -81,11 +107,78 @@ impl Names {
     }
 }
 
+/// The tables whose rows can be read. Anything else in the database stays out of reach.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Table {
+    RequestLog,
+    AccessLog,
+    ActionLog,
+    ConnectionLog,
+    StatusHistory,
+}
+
+impl Table {
+    /// The audit logs, in the order they're read
+    pub const LOGS: [Table; 4] = [Self::AccessLog, Self::ActionLog, Self::ConnectionLog, Self::RequestLog];
+
+    fn sql_name(self) -> &'static str {
+        match self {
+            Self::RequestLog => "requestAuditLog",
+            Self::AccessLog => "accessAuditLog",
+            Self::ActionLog => "actionAuditLog",
+            Self::ConnectionLog => "connectionAuditLog",
+            Self::StatusHistory => "statusHistory",
+        }
+    }
+
+    /// The log type Pangolin's event streaming names this table's rows by
+    pub fn log_type(self) -> &'static str {
+        match self {
+            Self::RequestLog => "request",
+            Self::AccessLog => "access",
+            Self::ActionLog => "action",
+            Self::ConnectionLog => "connection",
+            Self::StatusHistory => "status",
+        }
+    }
+}
+
+/// Rows of a [`Table`], each as a JSON object keyed by column name
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct Rows {
+    /// Oldest first
+    pub rows: Vec<Map<String, Value>>,
+    /// The newest row ID in the table, `None` while it's empty
+    pub max_id: Option<i64>,
+}
+
+/// The latest status of a site, resource or health check
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct Status {
+    /// The `statusHistory` row it comes from
+    pub id: i64,
+    pub entity_type: String,
+    pub entity_id: i64,
+    pub org_id: Option<String>,
+    pub status: String,
+    /// Unix seconds
+    pub timestamp: i64,
+    pub name: Option<String>,
+}
+
 #[derive(Debug, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 enum Request {
     Names(Ids),
     Online,
+    /// Up to `limit` (at most [`MAX_ROWS`]) rows with an ID above `after`
+    Rows {
+        table: Table,
+        after: i64,
+        limit: u32,
+    },
+    LatestStatus,
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -93,6 +186,8 @@ enum Request {
 enum Answer {
     Names(Names),
     Online(Online),
+    Rows(Rows),
+    LatestStatus(Vec<Status>),
     /// The database file doesn't exist (yet)
     Missing,
     Failed(String),
@@ -139,6 +234,23 @@ impl PangolinDb {
     pub async fn online(&self) -> Result<Online, DbError> {
         match self.ask(Request::Online).await? {
             Answer::Online(online) => Ok(online),
+            other => Err(unexpected(other)),
+        }
+    }
+
+    /// Up to `limit` rows of `table` after the row ID `after`, oldest first, and the newest ID.
+    /// A `limit` of 0 only asks for the newest ID.
+    pub async fn rows(&self, table: Table, after: i64, limit: u32) -> Result<Rows, DbError> {
+        match self.ask(Request::Rows { table, after, limit }).await? {
+            Answer::Rows(rows) => Ok(rows),
+            other => Err(unexpected(other)),
+        }
+    }
+
+    /// The latest status of every site, resource and health check that still exists
+    pub async fn latest_status(&self) -> Result<Vec<Status>, DbError> {
+        match self.ask(Request::LatestStatus).await? {
+            Answer::LatestStatus(status) => Ok(status),
             other => Err(unexpected(other)),
         }
     }
@@ -213,6 +325,8 @@ fn answer(db: &Path, request: Request) -> Answer {
     let result = open(db).and_then(|conn| match request {
         Request::Names(ids) => Ok(Answer::Names(names(&conn, &ids))),
         Request::Online => online(&conn).map(Answer::Online),
+        Request::Rows { table, after, limit } => rows(&conn, table, after, limit).map(Answer::Rows),
+        Request::LatestStatus => latest_status(&conn).map(Answer::LatestStatus),
     });
     result.unwrap_or_else(|e| Answer::Failed(e.to_string()))
 }
@@ -247,7 +361,83 @@ fn names(conn: &Connection, ids: &Ids) -> Names {
         let found = one(conn, r#"SELECT username FROM "user" WHERE id = ?1"#, [id], |r| r.get(0));
         out.users.extend(found.map(|n| (id.clone(), n)));
     }
+    for &id in ids.sites.iter().take(MAX_IDS) {
+        let found = one(conn, "SELECT name FROM sites WHERE siteId = ?1", [id], |r| r.get(0));
+        out.sites.extend(found.map(|n| (id, n)));
+    }
+    for &id in ids.health_checks.iter().take(MAX_IDS) {
+        let found: Option<Option<String>> =
+            one(conn, "SELECT name FROM targetHealthCheck WHERE targetHealthCheckId = ?1", [id], |r| r.get(0));
+        out.health_checks.extend(found.flatten().map(|n| (id, n)));
+    }
     out
+}
+
+fn rows(conn: &Connection, table: Table, after: i64, limit: u32) -> rusqlite::Result<Rows> {
+    // The table name comes from the fixed set above, never from the request
+    let name = table.sql_name();
+    let max_id = conn.query_row(&format!(r#"SELECT MAX(id) FROM "{name}""#), [], |r| r.get(0))?;
+    let mut stmt = conn.prepare(&format!(r#"SELECT * FROM "{name}" WHERE id > ?1 ORDER BY id LIMIT ?2"#))?;
+    let columns: Vec<String> = stmt.column_names().map(str::to_owned).collect();
+    let mut found = stmt.query(rusqlite::params![after, limit.min(MAX_ROWS)])?;
+    let mut rows = Vec::new();
+    let mut size = 0;
+    // At least one row, so a large one can't stop progress; the rest wait for the next request
+    while size < ROWS_BUDGET
+        && let Some(r) = found.next()?
+    {
+        let mut row = Map::new();
+        for (i, column) in columns.iter().enumerate() {
+            row.insert(column.clone(), json_value(r.get_ref(i)?));
+        }
+        size += serde_json::to_vec(&row).map_or(0, |b| b.len());
+        rows.push(row);
+    }
+    Ok(Rows { rows, max_id })
+}
+
+/// A column value as JSON. Pangolin keeps booleans as 0 and 1 and JSON documents as text, as its
+/// event streaming sends them. Blobs aren't used by the log tables and become null; text longer
+/// than [`MAX_TEXT`] is cut.
+fn json_value(v: ValueRef) -> Value {
+    match v {
+        ValueRef::Null | ValueRef::Blob(_) => Value::Null,
+        ValueRef::Integer(i) => i.into(),
+        ValueRef::Real(f) => serde_json::Number::from_f64(f).map_or(Value::Null, Value::Number),
+        ValueRef::Text(t) => {
+            let mut text = String::from_utf8_lossy(&t[..t.len().min(MAX_TEXT)]).into_owned();
+            if t.len() > MAX_TEXT {
+                text.push_str("…[cut]");
+            }
+            text.into()
+        }
+    }
+}
+
+fn latest_status(conn: &Connection) -> rusqlite::Result<Vec<Status>> {
+    let mut stmt = conn.prepare(
+        r#"SELECT s.id, s.entityType, s.entityId, s.orgId, s.status, s.timestamp, COALESCE(si.name, r.name, h.name)
+           FROM statusHistory s
+           JOIN (SELECT MAX(id) AS id FROM statusHistory GROUP BY entityType, entityId) l ON l.id = s.id
+           LEFT JOIN sites si ON s.entityType = 'site' AND si.siteId = s.entityId
+           LEFT JOIN resources r ON s.entityType = 'resource' AND r.resourceId = s.entityId
+           LEFT JOIN targetHealthCheck h
+             ON s.entityType = 'health_check' AND h.targetHealthCheckId = s.entityId
+           WHERE si.siteId IS NOT NULL OR r.resourceId IS NOT NULL OR h.targetHealthCheckId IS NOT NULL
+           ORDER BY s.id"#,
+    )?;
+    stmt.query_map([], |r| {
+        Ok(Status {
+            id: r.get(0)?,
+            entity_type: r.get(1)?,
+            entity_id: r.get(2)?,
+            org_id: r.get(3)?,
+            status: r.get(4)?,
+            timestamp: r.get(5)?,
+            name: r.get(6)?,
+        })
+    })?
+    .collect()
 }
 
 fn one<T, P: rusqlite::Params>(
@@ -286,6 +476,8 @@ mod tests {
             site_resources: [3].into(),
             clients: [11].into(),
             users: ["u1x9k2p8q7".to_owned(), "x' OR 1=1 --".to_owned()].into(),
+            sites: [42].into(),
+            health_checks: [5, 6].into(),
         }
     }
 
@@ -295,6 +487,12 @@ mod tests {
         let db = dir.path().join("db.sqlite");
         let pangolin = testdb::create(&db);
         pangolin.execute("UPDATE clients SET online = 1 WHERE clientId = 11", []).unwrap();
+        pangolin
+            .execute_batch(
+                "INSERT INTO statusHistory (entityType, entityId, orgId, status, timestamp)
+                 VALUES ('site', 42, 'org-1', 'offline', 100), ('site', 42, 'org-1', 'online', 160);",
+            )
+            .unwrap();
         let socket = dir.path().join("s");
         let listener = UnixListener::bind(&socket).unwrap();
         let path = db.clone();
@@ -307,7 +505,12 @@ mod tests {
             assert_eq!(names.site_resource(3).as_deref(), Some("NAS share"));
             assert_eq!(names.client(11).as_deref(), Some("alice-laptop"));
             assert_eq!(names.users.len(), 1);
+            assert_eq!(names.sites[&42], "homelab");
+            assert_eq!(names.health_checks.len(), 1);
             assert_eq!(source.online().await.unwrap()[&11].username.as_deref(), Some("alice"));
+            let rows = source.rows(Table::StatusHistory, 0, 10).await.unwrap();
+            assert_eq!((rows.rows.len(), rows.max_id), (2, Some(2)));
+            assert_eq!(source.latest_status().await.unwrap().len(), 1);
         }
 
         // Garbage doesn't stop the helper
@@ -317,6 +520,81 @@ mod tests {
         bad.read_to_string(&mut reply).unwrap();
         assert!(reply.contains("bad request"), "{reply}");
         assert!(PangolinDb::Helper(socket).online().await.is_ok());
+    }
+
+    #[tokio::test]
+    async fn reads_rows_after_an_id() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("db.sqlite");
+        let pangolin = testdb::create(&path);
+        let db = PangolinDb::File(path);
+        assert_eq!(db.rows(Table::AccessLog, 0, 10).await.unwrap(), Rows::default(), "empty table");
+        for i in 0..5 {
+            pangolin
+                .execute(
+                    "INSERT INTO accessAuditLog (timestamp, orgId, action, type, ip) VALUES (?1, 'org-1', ?2, 'login', NULL)",
+                    rusqlite::params![1_790_000_000 + i, i % 2],
+                )
+                .unwrap();
+        }
+        let rows = db.rows(Table::AccessLog, 2, 2).await.unwrap();
+        assert_eq!(rows.max_id, Some(5));
+        let ids: Vec<_> = rows.rows.iter().map(|r| r["id"].as_i64().unwrap()).collect();
+        assert_eq!(ids, vec![3, 4]);
+        assert_eq!(rows.rows[0]["action"], 0);
+        assert_eq!(rows.rows[0]["type"], "login");
+        assert!(rows.rows[0]["ip"].is_null());
+        let newest = db.rows(Table::AccessLog, 0, 0).await.unwrap();
+        assert_eq!((newest.rows.len(), newest.max_id), (0, Some(5)), "a limit of 0 only asks for the newest ID");
+        assert_eq!(db.rows(Table::AccessLog, 0, u32::MAX).await.unwrap().rows.len(), 5);
+
+        // Large rows are cut and spread over several answers
+        let big = "x".repeat(MAX_TEXT * 2);
+        for _ in 0..40 {
+            pangolin.execute("INSERT INTO accessAuditLog (orgId, userAgent) VALUES ('org-1', ?1)", [&big]).unwrap();
+        }
+        let rows = db.rows(Table::AccessLog, 5, MAX_ROWS).await.unwrap();
+        let agent = rows.rows[0]["userAgent"].as_str().unwrap();
+        assert!(agent.len() < MAX_TEXT + 16 && agent.ends_with("[cut]"));
+        assert!(rows.rows.len() < 40 && rows.rows.len() * MAX_TEXT >= ROWS_BUDGET, "{}", rows.rows.len());
+    }
+
+    #[tokio::test]
+    async fn latest_status_skips_deleted_entities() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("db.sqlite");
+        let pangolin = testdb::create(&path);
+        pangolin
+            .execute_batch(
+                "INSERT INTO statusHistory (entityType, entityId, orgId, status, timestamp) VALUES
+                   ('site', 42, 'org-1', 'online', 100),
+                   ('health_check', 5, 'org-1', 'healthy', 110),
+                   ('site', 42, 'org-1', 'offline', 120),
+                   ('site', 77, 'org-1', 'offline', 130),
+                   ('resource', 7, 'org-1', 'degraded', 140),
+                   ('mystery', 1, 'org-1', 'odd', 150);",
+            )
+            .unwrap();
+        let latest = PangolinDb::File(path).latest_status().await.unwrap();
+        let summary: Vec<_> = latest
+            .iter()
+            .map(|s| (s.entity_type.as_str(), s.entity_id, s.status.as_str(), s.name.as_deref()))
+            .collect();
+        assert_eq!(
+            summary,
+            vec![
+                ("health_check", 5, "healthy", Some("nas-web")),
+                ("site", 42, "offline", Some("homelab")),
+                ("resource", 7, "degraded", Some("Cloud")),
+            ]
+        );
+    }
+
+    #[test]
+    fn requests_name_only_known_tables() {
+        assert!(serde_json::from_str::<Request>(r#"{"rows":{"table":"user","after":0,"limit":1}}"#).is_err());
+        let ok = serde_json::from_str::<Request>(r#"{"rows":{"table":"request_log","after":0,"limit":1}}"#);
+        assert!(ok.is_ok());
     }
 
     #[tokio::test]

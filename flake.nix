@@ -44,7 +44,11 @@
               settings = {
                 role = "hub";
                 sources = [
-                  { type = "pangolinWebhook"; id = "pangolin"; listen = "192.168.10.1:9872";
+                  { type = "pangolinLogs"; id = "pangolin";
+                    dbPath = "/var/lib/pangolin/config/db/db.sqlite"; }
+                  { type = "pangolinStatus"; id = "pangolin-status";
+                    dbPath = "/var/lib/pangolin/config/db/db.sqlite"; }
+                  { type = "pangolinWebhook"; id = "pangolin-stream"; listen = "192.168.10.1:9872";
                     tokenFile = "/run/secrets/oversight/pangolin-token";
                     dbPath = "/var/lib/pangolin/config/db/db.sqlite"; }
                   { type = "pangolinClients"; id = "pangolin-clients";
@@ -79,8 +83,7 @@
         pkg-config                        # System dependency path resolution
 
         # Local testing
-        curl                              # `just send`: post sample webhooks to a local agent
-        sqlite                            # Inspect the agent's database
+        sqlite                            # `just run`: the stand-in Pangolin database
 
         # Security
         cargo-audit                       # `just audit`: known vulnerabilities in dependencies

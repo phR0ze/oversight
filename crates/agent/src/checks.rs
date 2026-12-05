@@ -8,9 +8,10 @@
 //! - `store.size` (kind `store`): `warn` for 24 hours after data was deleted early because the
 //!   database reached its size limit (a `store.trimmed` event), `ok` otherwise.
 //! - `disk.data` (kind `disk`): free space where the database lives.
+//! - Checks sources report on what they watch, e.g. `site.<id>` from a Pangolin status source.
 //!
-//! State is kept in memory: after a restart every source starts over at `unknown`. The store and
-//! disk are looked at whenever the checks are read.
+//! State is kept in memory: after a restart every source starts over at `unknown`, and sources
+//! restore their own checks. The store and disk are looked at whenever the checks are read.
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
@@ -21,6 +22,7 @@ use oversight_core::AgentConfig;
 use oversight_core::api::{Check, CheckSpec, CheckStatus, EventFilter, EventQuery};
 use oversight_core::config::{SELF_SOURCE, SourceConfig};
 use oversight_core::event::Event;
+use oversight_sources::LiveChecks;
 use oversight_store::Store;
 
 use crate::retention;
@@ -42,6 +44,8 @@ pub struct Checks {
     /// The database's size limit in bytes
     max_bytes: u64,
     disk: Arc<Mutex<(CheckStatus, DateTime<Utc>)>>,
+    /// Reported by the sources
+    live: LiveChecks,
     started: DateTime<Utc>,
 }
 
@@ -69,8 +73,14 @@ impl Checks {
             data_dir: config.data_dir.clone(),
             max_bytes: retention::max_bytes(config.retention.effective(config.role)),
             disk: Arc::new(Mutex::new((CheckStatus::Unknown, started))),
+            live: LiveChecks::default(),
             started,
         }
+    }
+
+    /// Where sources report their own checks
+    pub fn live(&self) -> LiveChecks {
+        self.live.clone()
     }
 
     /// Record a source's state. `since` moves only when the status changes.
@@ -93,6 +103,7 @@ impl Checks {
         }
         checks.push(self.store_check(store).await);
         checks.push(self.disk_check());
+        checks.extend(self.live.checks());
         checks
     }
 
@@ -181,7 +192,8 @@ fn disk_status(free: u64, total: u64) -> CheckStatus {
     }
 }
 
-/// The checks a config produces
+/// The checks a config produces. Sources add their own as they find what they watch, see
+/// [`Checks::live`].
 pub fn manifest(config: &AgentConfig) -> Vec<CheckSpec> {
     let mut specs: Vec<CheckSpec> = config
         .sources

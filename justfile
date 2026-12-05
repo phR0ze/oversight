@@ -35,18 +35,18 @@ fmt:
 schema:
     {{ dev }} cargo run -q -p oversight-cli -- config schema
 
-# Throwaway data dir, config, token and socket for `just run`
+# Throwaway data dir, config, stand-in Pangolin database and socket for `just run`
 data := "/tmp/oversight-dev"
-port := "9872"
-token := "dev-token"
+pangolin := data + "/pangolin.sqlite"
+fixtures := justfile_directory() + "/crates/sources/tests/fixtures"
 
-# Run a local agent with a Pangolin webhook on 127.0.0.1:9872 (stop with Ctrl-C)
+# Run a local agent polling a stand-in Pangolin database (stop with Ctrl-C)
 run:
     #!/usr/bin/env bash
     set -euo pipefail
     umask 077
     mkdir -p "{{data}}"
-    printf '%s\n' "{{token}}" > "{{data}}/token"
+    {{ dev }} sqlite3 "{{pangolin}}" ".read {{fixtures}}/pangolin-schema.sql"
     cat > "{{data}}/config.json" <<EOF
     {
       "version": 1,
@@ -55,17 +55,23 @@ run:
       "dataDir": "{{data}}/data",
       "socket": "{{data}}/oversight.sock",
       "sources": [
-        { "type": "pangolinWebhook", "id": "pangolin", "listen": "127.0.0.1:{{port}}", "tokenFile": "{{data}}/token" }
+        { "type": "pangolinLogs", "id": "pangolin", "dbPath": "{{pangolin}}", "intervalSecs": 2 },
+        { "type": "pangolinStatus", "id": "pangolin-status", "dbPath": "{{pangolin}}", "intervalSecs": 2 },
+        { "type": "pangolinClients", "id": "pangolin-clients", "dbPath": "{{pangolin}}", "intervalSecs": 2 }
       ]
     }
     EOF
-    echo "config: {{data}}/config.json"
+    echo "config: {{data}}/config.json, Pangolin stand-in: {{pangolin}}"
     {{ dev }} cargo run -q -p oversight-cli -- agent --config "{{data}}/config.json"
 
-# Send a Pangolin batch to the local agent (default: the synthetic sample)
-send file="crates/sources/tests/fixtures/pangolin-batch.json":
-    @curl -sS -w '%{http_code}\n' -H "Authorization: Bearer {{token}}" -H "Content-Type: application/json" \
-      --data-binary "@{{file}}" "http://127.0.0.1:{{port}}/"
+# Add synthetic audit-log rows to the stand-in database (default: one or two of each kind)
+send file=(fixtures + "/pangolin-rows.sql"):
+    @{{ dev }} sqlite3 "{{pangolin}}" ".read {{file}}"
+
+# Change the stand-in site's status, e.g. `just site offline` or `just site online`
+site status:
+    @{{ dev }} sqlite3 "{{pangolin}}" "INSERT INTO statusHistory (entityType, entityId, orgId, status, timestamp) \
+      VALUES ('site', 42, 'org-1', '{{status}}', strftime('%s', 'now'))"
 
 # Query the local agent, e.g. `just cli events --severity warn` or `just cli show <id>`
 cli *args:
