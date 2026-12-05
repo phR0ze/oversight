@@ -10,7 +10,9 @@ pub mod webhook;
 
 #[cfg(test)]
 pub(crate) mod testdb {
-    //! A tiny stand-in for Pangolin's database with just the tables and columns the sources read
+    //! A tiny stand-in for Pangolin's database with just the tables and columns the sources read.
+    //! Use the SQLite column names (`PRAGMA table_info`), not Pangolin's Drizzle field names: its
+    //! `user` table keys on `id`, which Drizzle calls `userId`.
 
     use std::path::Path;
 
@@ -23,7 +25,7 @@ pub(crate) mod testdb {
             PRAGMA journal_mode = WAL;
             CREATE TABLE resources (resourceId INTEGER PRIMARY KEY, name TEXT, fullDomain TEXT);
             CREATE TABLE siteResources (siteResourceId INTEGER PRIMARY KEY, name TEXT);
-            CREATE TABLE "user" (userId TEXT PRIMARY KEY, username TEXT);
+            CREATE TABLE "user" (id TEXT PRIMARY KEY, username TEXT);
             CREATE TABLE clients (clientId INTEGER PRIMARY KEY, name TEXT, userId TEXT, online INTEGER);
             INSERT INTO resources VALUES (7, 'Cloud', 'cloud.example.com');
             INSERT INTO siteResources VALUES (3, 'NAS share');

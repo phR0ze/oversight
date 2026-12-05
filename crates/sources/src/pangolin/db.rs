@@ -244,7 +244,7 @@ fn names(conn: &Connection, ids: &Ids) -> Names {
         out.clients.extend(found.map(|n| (id, n)));
     }
     for id in ids.users.iter().take(MAX_IDS) {
-        let found = one(conn, r#"SELECT username FROM "user" WHERE userId = ?1"#, [id], |r| r.get(0));
+        let found = one(conn, r#"SELECT username FROM "user" WHERE id = ?1"#, [id], |r| r.get(0));
         out.users.extend(found.map(|n| (id.clone(), n)));
     }
     out
@@ -268,7 +268,7 @@ fn one<T, P: rusqlite::Params>(
 fn online(conn: &Connection) -> rusqlite::Result<Online> {
     let mut stmt = conn.prepare(
         r#"SELECT c.clientId, c.name, c.userId, u.username
-           FROM clients c LEFT JOIN "user" u ON u.userId = c.userId
+           FROM clients c LEFT JOIN "user" u ON u.id = c.userId
            WHERE c.online = 1"#,
     )?;
     stmt.query_map([], |r| Ok((r.get(0)?, Client { name: r.get(1)?, user_id: r.get(2)?, username: r.get(3)? })))?
