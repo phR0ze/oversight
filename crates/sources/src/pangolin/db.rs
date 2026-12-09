@@ -93,6 +93,9 @@ pub struct Names {
     pub sites: BTreeMap<i64, String>,
     #[serde(default)]
     pub health_checks: BTreeMap<i64, String>,
+    /// Health checks among those looked up that are turned off (`hcEnabled` 0)
+    #[serde(default)]
+    pub disabled_health_checks: BTreeSet<i64>,
 }
 
 impl Names {
@@ -165,6 +168,9 @@ pub struct Status {
     /// Unix seconds
     pub timestamp: i64,
     pub name: Option<String>,
+    /// For a health check, whether it's turned on; `None` for other entities
+    #[serde(default)]
+    pub enabled: Option<bool>,
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -366,9 +372,15 @@ fn names(conn: &Connection, ids: &Ids) -> Names {
         out.sites.extend(found.map(|n| (id, n)));
     }
     for &id in ids.health_checks.iter().take(MAX_IDS) {
-        let found: Option<Option<String>> =
-            one(conn, "SELECT name FROM targetHealthCheck WHERE targetHealthCheckId = ?1", [id], |r| r.get(0));
-        out.health_checks.extend(found.flatten().map(|n| (id, n)));
+        let found: Option<(Option<String>, Option<bool>)> =
+            one(conn, "SELECT name, hcEnabled FROM targetHealthCheck WHERE targetHealthCheckId = ?1", [id], |r| {
+                Ok((r.get(0)?, r.get(1)?))
+            });
+        let Some((name, enabled)) = found else { continue };
+        out.health_checks.extend(name.map(|n| (id, n)));
+        if enabled == Some(false) {
+            out.disabled_health_checks.insert(id);
+        }
     }
     out
 }
@@ -416,7 +428,8 @@ fn json_value(v: ValueRef) -> Value {
 
 fn latest_status(conn: &Connection) -> rusqlite::Result<Vec<Status>> {
     let mut stmt = conn.prepare(
-        r#"SELECT s.id, s.entityType, s.entityId, s.orgId, s.status, s.timestamp, COALESCE(si.name, r.name, h.name)
+        r#"SELECT s.id, s.entityType, s.entityId, s.orgId, s.status, s.timestamp, COALESCE(si.name, r.name, h.name),
+                  h.hcEnabled
            FROM statusHistory s
            JOIN (SELECT MAX(id) AS id FROM statusHistory GROUP BY entityType, entityId) l ON l.id = s.id
            LEFT JOIN sites si ON s.entityType = 'site' AND si.siteId = s.entityId
@@ -435,6 +448,7 @@ fn latest_status(conn: &Connection) -> rusqlite::Result<Vec<Status>> {
             status: r.get(4)?,
             timestamp: r.get(5)?,
             name: r.get(6)?,
+            enabled: r.get(7)?,
         })
     })?
     .collect()
@@ -477,7 +491,7 @@ mod tests {
             clients: [11].into(),
             users: ["u1x9k2p8q7".to_owned(), "x' OR 1=1 --".to_owned()].into(),
             sites: [42].into(),
-            health_checks: [5, 6].into(),
+            health_checks: [5, 6, 9].into(),
         }
     }
 
@@ -506,7 +520,8 @@ mod tests {
             assert_eq!(names.client(11).as_deref(), Some("alice-laptop"));
             assert_eq!(names.users.len(), 1);
             assert_eq!(names.sites[&42], "homelab");
-            assert_eq!(names.health_checks.len(), 1);
+            assert_eq!(names.health_checks.len(), 2);
+            assert_eq!(names.disabled_health_checks, [6].into());
             assert_eq!(source.online().await.unwrap()[&11].username.as_deref(), Some("alice"));
             let rows = source.rows(Table::StatusHistory, 0, 10).await.unwrap();
             assert_eq!((rows.rows.len(), rows.max_id), (2, Some(2)));
@@ -578,14 +593,14 @@ mod tests {
         let latest = PangolinDb::File(path).latest_status().await.unwrap();
         let summary: Vec<_> = latest
             .iter()
-            .map(|s| (s.entity_type.as_str(), s.entity_id, s.status.as_str(), s.name.as_deref()))
+            .map(|s| (s.entity_type.as_str(), s.entity_id, s.status.as_str(), s.name.as_deref(), s.enabled))
             .collect();
         assert_eq!(
             summary,
             vec![
-                ("health_check", 5, "healthy", Some("nas-web")),
-                ("site", 42, "offline", Some("homelab")),
-                ("resource", 7, "degraded", Some("Cloud")),
+                ("health_check", 5, "healthy", Some("nas-web"), Some(true)),
+                ("site", 42, "offline", Some("homelab"), None),
+                ("resource", 7, "degraded", Some("Cloud"), None),
             ]
         );
     }

@@ -6,7 +6,8 @@ CREATE TABLE IF NOT EXISTS siteResources (siteResourceId INTEGER PRIMARY KEY, na
 CREATE TABLE IF NOT EXISTS "user" (id TEXT PRIMARY KEY, username TEXT, passwordHash TEXT);
 CREATE TABLE IF NOT EXISTS clients (clientId INTEGER PRIMARY KEY, name TEXT, userId TEXT, online INTEGER);
 CREATE TABLE IF NOT EXISTS sites (siteId INTEGER PRIMARY KEY, name TEXT);
-CREATE TABLE IF NOT EXISTS targetHealthCheck (targetHealthCheckId INTEGER PRIMARY KEY, name TEXT);
+CREATE TABLE IF NOT EXISTS targetHealthCheck (targetHealthCheckId INTEGER PRIMARY KEY, name TEXT,
+    hcEnabled INTEGER);
 CREATE TABLE IF NOT EXISTS requestAuditLog (id INTEGER PRIMARY KEY AUTOINCREMENT, timestamp INTEGER,
     orgId TEXT, action INTEGER, reason INTEGER, actorType TEXT, actor TEXT, actorId TEXT, resourceId INTEGER,
     siteResourceId INTEGER, ip TEXT, location TEXT, userAgent TEXT, metadata TEXT, headers TEXT, query TEXT,
@@ -28,4 +29,5 @@ INSERT OR IGNORE INTO "user" VALUES ('u1x9k2p8q7', 'alice', 'not-a-hash');
 INSERT OR IGNORE INTO clients VALUES (11, 'alice-laptop', 'u1x9k2p8q7', 0);
 INSERT OR IGNORE INTO clients VALUES (12, 'backup-runner', NULL, 0);
 INSERT OR IGNORE INTO sites VALUES (42, 'homelab');
-INSERT OR IGNORE INTO targetHealthCheck VALUES (5, 'nas-web');
+INSERT OR IGNORE INTO targetHealthCheck VALUES (5, 'nas-web', 1);
+INSERT OR IGNORE INTO targetHealthCheck VALUES (6, 'old-web', 0);

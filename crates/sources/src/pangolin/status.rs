@@ -5,9 +5,14 @@
 //!
 //! - **Position.** The last row ID handled is the checkpoint, committed with the events. The first
 //!   run starts at the newest row; a table whose IDs went backwards restarts there too.
+//! - **Changes only.** Pangolin also writes rows that repeat an entity's status, e.g. each time a
+//!   Newt reconnects. A row makes an event only if its status differs from the entity's last one,
+//!   known from the rows read and, at start, from each entity's latest row up to the checkpoint.
 //! - **Checks.** One per site, resource and health check, seeded from each one's latest status
-//!   whenever the source starts, then kept up to date from the rows read.
+//!   whenever the source starts, then kept up to date from the rows read. Health checks that are
+//!   turned off get none: their status stays `unknown` and says nothing about the service.
 
+use std::collections::HashMap;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -33,6 +38,9 @@ impl PangolinStatus {
         Self { config }
     }
 }
+
+/// Each entity's last status, by entity type and ID
+type LastStatus = HashMap<(String, i64), String>;
 
 /// The source's checkpoint
 #[derive(Debug, Clone, Copy, Default, PartialEq, Serialize, Deserialize)]
@@ -60,6 +68,7 @@ impl Source for PangolinStatus {
                 None => None,
             };
             let mut seeded = false;
+            let mut last_status = LastStatus::new();
             let mut failing: Option<String> = None;
             let mut interval = tokio::time::interval(Duration::from_secs(self.config.interval_secs.into()));
             interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
@@ -71,11 +80,20 @@ impl Source for PangolinStatus {
                 }
                 let read = async {
                     if !seeded {
-                        seed(&ctx.checks, &db.latest_status().await?);
+                        let latest = db.latest_status().await?;
+                        seed(&ctx.checks, &latest);
+                        // A newer row than the checkpoint is still to be read, and compared with
+                        // the status before it
+                        let upto = progress.map_or(i64::MAX, |p| p.last);
+                        last_status = latest
+                            .into_iter()
+                            .filter(|s| s.id <= upto)
+                            .map(|s| ((s.entity_type, s.entity_id), s.status))
+                            .collect();
                         seeded = true;
                     }
                     loop {
-                        let full = self.poll(&ctx, &db, &mut progress).await?;
+                        let full = self.poll(&ctx, &db, &mut progress, &mut last_status).await?;
                         if !full {
                             return Ok::<_, PollError>(());
                         }
@@ -122,6 +140,7 @@ impl PangolinStatus {
         ctx: &SourceContext,
         db: &PangolinDb,
         progress: &mut Option<Progress>,
+        last_status: &mut LastStatus,
     ) -> Result<bool, PollError> {
         let id = &self.config.id;
         let after = progress.map(|p| p.last);
@@ -132,7 +151,8 @@ impl PangolinStatus {
             match after {
                 None => tracing::info!(source = %id, "starting at status row {newest}"),
                 Some(after) => {
-                    tracing::warn!(source = %id, "status IDs went back from {after} to {newest}, restarting at the newest row")
+                    tracing::warn!(source = %id, "status IDs went back from {after} to {newest}, restarting at the newest row");
+                    last_status.clear();
                 }
             }
             let next = Progress { last: newest };
@@ -149,14 +169,21 @@ impl PangolinStatus {
         let full = last < newest;
         let names = names(id, db, &rows.rows).await;
         let recv = Utc::now();
-        let events: Vec<Event> = rows.rows.iter().map(|row| map(&ctx.host, id, &names, row, recv)).collect();
+        let changes: Vec<_> = rows.rows.iter().filter(|row| changes(last_status, row)).collect();
+        let repeats = rows.rows.len() - changes.len();
+        let events: Vec<Event> = changes.into_iter().map(|row| map(&ctx.host, id, &names, row, recv)).collect();
         let next = Progress { last };
         let result = commit(ctx, id, WriteBatch { events, ..Default::default() }, next).await?;
         *progress = Some(next);
         for row in &rows.rows {
             update_check(&ctx.checks, row, &names);
         }
-        tracing::info!(source = %id, "read {} status change(s): {} new event(s)", rows.rows.len(), result.inserted);
+        tracing::info!(
+            source = %id,
+            "read {} status row(s): {} new event(s), {repeats} unchanged",
+            rows.rows.len(),
+            result.inserted
+        );
         Ok(full)
     }
 }
@@ -201,6 +228,17 @@ fn name(names: &Names, entity_type: &str, id: i64) -> Option<String> {
     }
 }
 
+/// Whether `row` changes its entity's status, which it then records. A row without an entity or a
+/// status counts as a change.
+fn changes(last: &mut LastStatus, row: &Map<String, Value>) -> bool {
+    let (Some(entity_type), Some(id), Some(status)) =
+        (str_(row, "entityType"), int(row, "entityId"), str_(row, "status"))
+    else {
+        return true;
+    };
+    last.insert((entity_type.to_owned(), id), status.to_owned()).as_deref() != Some(status)
+}
+
 /// A `statusHistory` row as an event
 fn map(host: &str, source: &str, names: &Names, row: &Map<String, Value>, recv: DateTime<Utc>) -> Event {
     let entity_type = str_(row, "entityType").unwrap_or("unknown");
@@ -241,6 +279,10 @@ fn map(host: &str, source: &str, names: &Names, row: &Map<String, Value>, recv: 
 /// Checks for the latest status of every entity, as Pangolin has it now
 fn seed(checks: &LiveChecks, latest: &[Status]) {
     for s in latest {
+        if s.enabled == Some(false) {
+            checks.remove(&format!("{}.{}", s.entity_type, s.entity_id));
+            continue;
+        }
         let since = DateTime::from_timestamp(s.timestamp, 0).unwrap_or_else(Utc::now);
         set_check(checks, &s.entity_type, s.entity_id, &s.status, s.name.as_deref(), since);
     }
@@ -252,6 +294,10 @@ fn update_check(checks: &LiveChecks, row: &Map<String, Value>, names: &Names) {
     else {
         return;
     };
+    if entity_type == "health_check" && names.disabled_health_checks.contains(&id) {
+        checks.remove(&format!("{entity_type}.{id}"));
+        return;
+    }
     let since = int(row, "timestamp").and_then(|s| DateTime::from_timestamp(s, 0)).unwrap_or_else(Utc::now);
     set_check(checks, entity_type, id, status, name(names, entity_type, id).as_deref(), since);
 }
@@ -365,6 +411,62 @@ mod tests {
         eventually(|| async { store.events(query.clone()).await.unwrap().events.len() == 1 }).await;
         let offline_since = DateTime::from_timestamp(1_790_000_100, 0).unwrap();
         eventually(|| async { check(&checks, "site.42") == Some((CheckStatus::Crit, offline_since)) }).await;
+        shutdown.cancel();
+        task.await.unwrap().unwrap();
+    }
+
+    #[tokio::test]
+    async fn reports_only_changes_and_skips_disabled_checks() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join("db.sqlite");
+        let pangolin = testdb::create(&db);
+        change(&pangolin, "site", 42, "online", 1_790_000_000);
+        change(&pangolin, "health_check", 6, "unknown", 1_790_000_000); // turned off
+        let store = Store::open(dir.path().join("events.db")).unwrap();
+        let config = PangolinStatusSource { id: "status".into(), db_path: Some(db), db_socket: None, interval_secs: 1 };
+        let start = || {
+            let shutdown = CancellationToken::new();
+            let ctx = SourceContext::new("vps-a", store.clone(), shutdown.clone());
+            let checks = ctx.checks.clone();
+            let task = tokio::spawn(Arc::new(PangolinStatus::new(config.clone())).run(ctx));
+            (shutdown, checks, task)
+        };
+        let handled = |last: i64| {
+            let store = store.clone();
+            async move { store.checkpoint("status").await.unwrap() == Some(format!(r#"{{"last":{last}}}"#)) }
+        };
+        let actions = || async {
+            let events = store.events(EventQuery::default()).await.unwrap().events;
+            let mut actions: Vec<_> = events.into_iter().map(|e| e.action).collect();
+            actions.sort();
+            actions
+        };
+
+        let (shutdown, checks, task) = start();
+        eventually(|| handled(2)).await;
+        assert!(check(&checks, "health_check.6").is_none(), "a disabled health check has no check");
+        for (entity_type, id, status) in [
+            ("site", 42, "online"),
+            ("site", 42, "offline"),
+            ("site", 42, "offline"),
+            ("health_check", 5, "healthy"),
+            ("health_check", 5, "healthy"),
+            ("health_check", 6, "unknown"),
+        ] {
+            change(&pangolin, entity_type, id, status, 1_790_000_100);
+        }
+        eventually(|| handled(8)).await;
+        assert_eq!(actions().await, ["health_check.healthy", "site.offline"]);
+        assert_eq!(check(&checks, "health_check.5").unwrap().0, CheckStatus::Ok);
+        assert!(check(&checks, "health_check.6").is_none());
+        shutdown.cancel();
+        task.await.unwrap().unwrap();
+
+        // A change made while the agent was down is compared with the status before it, not after
+        change(&pangolin, "site", 42, "online", 1_790_000_200);
+        let (shutdown, _, task) = start();
+        eventually(|| handled(9)).await;
+        assert_eq!(actions().await, ["health_check.healthy", "site.offline", "site.online"]);
         shutdown.cancel();
         task.await.unwrap().unwrap();
     }

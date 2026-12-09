@@ -625,7 +625,7 @@ checksum = "384b8ab6d37215f3c5301a95a4accb5d64aa607f1fcb26a11b5303878451b4fe"
 
 [[package]]
 name = "oversight-agent"
-version = "0.5.0"
+version = "0.5.1"
 dependencies = [
  "anyhow",
  "axum",
@@ -647,7 +647,7 @@ dependencies = [
 
 [[package]]
 name = "oversight-cli"
-version = "0.5.0"
+version = "0.5.1"
 dependencies = [
  "anyhow",
  "chrono",
@@ -666,7 +666,7 @@ dependencies = [
 
 [[package]]
 name = "oversight-client"
-version = "0.5.0"
+version = "0.5.1"
 dependencies = [
  "chrono",
  "http-body-util",
@@ -682,7 +682,7 @@ dependencies = [
 
 [[package]]
 name = "oversight-core"
-version = "0.5.0"
+version = "0.5.1"
 dependencies = [
  "chrono",
  "schemars",
@@ -695,7 +695,7 @@ dependencies = [
 
 [[package]]
 name = "oversight-sources"
-version = "0.5.0"
+version = "0.5.1"
 dependencies = [
  "anyhow",
  "axum",
@@ -719,7 +719,7 @@ dependencies = [
 
 [[package]]
 name = "oversight-store"
-version = "0.5.0"
+version = "0.5.1"
 dependencies = [
  "chrono",
  "oversight-core",

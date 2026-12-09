@@ -51,6 +51,11 @@ impl LiveChecks {
         checks.insert(spec.id.clone(), (spec, check));
     }
 
+    /// Drop a check that no longer applies
+    pub fn remove(&self, id: &str) {
+        self.0.lock().expect("live checks lock").remove(id);
+    }
+
     pub fn checks(&self) -> Vec<Check> {
         self.0.lock().expect("live checks lock").values().map(|(_, c)| c.clone()).collect()
     }

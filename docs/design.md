@@ -258,6 +258,11 @@ was read only to understand the behavior):
   `entityType` (`site`, `resource`, `health_check`), `entityId`, `orgId`, `status` and `timestamp`
   (Unix seconds). For health checks `entityId` is the `targetHealthCheckId`. Pangolin writes the row
   first, then runs the org's alert rules. The table exists since `1.18` and nothing prunes it.
+- **Rows repeat a status.** Despite its name, `statusHistory` also gets rows that repeat an
+  entity's last status: a Newt reconnecting reports every health check behind it again, giving up
+  to five identical `healthy` rows per check within a second (seen on `ee-1.28.1`).
+- **A health check can be turned off** (`targetHealthCheck.hcEnabled` 0, the default for a target
+  created without one). Its status then stays `unknown` and says nothing about the service.
 - **A site going offline also marks its health checks unhealthy**, so one outage gives a
   `site.offline` and a `health_check.unhealthy` per check behind that site.
 - **Alert rules** (Enterprise Edition) turn changes into email or webhook actions. A webhook action
@@ -285,9 +290,15 @@ Source behavior:
   Each poll is one indexed read through the helper. Events and the new checkpoint commit in one
   batch. The first run starts at the newest row without emitting events, and a table whose IDs
   went backwards restarts there.
+- **Changes only**: a row makes an event only if its status differs from the entity's last one,
+  so repeats are read and checkpointed but not stored. The last status is kept in memory, seeded at
+  start from each entity's latest row up to the checkpoint; a newer row is still to be read and is
+  compared with that. An entity whose latest row came while the agent was down isn't seeded, so
+  its next row always makes an event.
 - **Fingerprint** `<host>/<source id>/status/<row id>`.
 - **Checks**, one per entity seen (see [Checks and manifest](#checks-and-manifest)), seeded at start
-  from each entity's latest row, so unlike the other checks they don't restart at `unknown`.
+  from each entity's latest row, so unlike the other checks they don't restart at `unknown`. A
+  health check that is turned off gets none, and loses the one it had; its rows still make events.
 
 | `entityType`   | `status`    | category   | action                   | outcome | severity |
 | -------------- | ----------- | ---------- | ------------------------ | ------- | -------- |

@@ -215,7 +215,7 @@ async fn sources_add_their_own_checks() {
         .execute_batch(
             "CREATE TABLE sites (siteId INTEGER PRIMARY KEY, name TEXT);
              CREATE TABLE resources (resourceId INTEGER PRIMARY KEY, name TEXT, fullDomain TEXT);
-             CREATE TABLE targetHealthCheck (targetHealthCheckId INTEGER PRIMARY KEY, name TEXT);
+             CREATE TABLE targetHealthCheck (targetHealthCheckId INTEGER PRIMARY KEY, name TEXT, hcEnabled INTEGER);
              CREATE TABLE statusHistory (id INTEGER PRIMARY KEY AUTOINCREMENT, entityType TEXT, entityId INTEGER,
                  orgId TEXT, status TEXT, timestamp INTEGER);
              INSERT INTO sites VALUES (42, 'homelab');
