@@ -1,28 +1,29 @@
 [package]
-name = "oversight-sources"
-description = "Event sources for the oversight agent"
+name = "oversight-pangolin"
+description = "Pangolin integration for oversight: audit logs, status changes and clients from its database"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
 
 [dependencies]
 oversight-core.workspace = true
+oversight-integration.workspace = true
 oversight-store.workspace = true
 anyhow.workspace = true
 axum.workspace = true
 chrono.workspace = true
-hyper.workspace = true
-hyper-util.workspace = true
+clap.workspace = true
 rusqlite.workspace = true
+schemars.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 socket2.workspace = true
 thiserror.workspace = true
 tokio.workspace = true
-tokio-util.workspace = true
 tracing.workspace = true
 
 [dev-dependencies]
 futures-util.workspace = true
 tempfile.workspace = true
+tokio-util.workspace = true
 tower = { version = "0.5", features = ["util"] }

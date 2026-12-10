@@ -14,12 +14,15 @@
 //! - **Rows become events as in [`super::audit`].** Only rows past the stored position are counted,
 //!   so a redelivery isn't counted twice.
 //! - **Authenticated first.** The token is checked before any of the body is read.
+//! - **`stream.<id>` check**, with gap detection on: `warn` for 24 hours after a `stream.gap`
+//!   event, `ok` otherwise. Read from the store, so it outlasts a restart.
 
 use std::collections::BTreeMap;
 use std::net::SocketAddr;
 use std::sync::{Arc, Mutex as SyncMutex};
 use std::time::{Duration, Instant};
 
+use crate::config::PangolinWebhookSource;
 use anyhow::Context;
 use axum::Router;
 use axum::body::Body;
@@ -27,7 +30,7 @@ use axum::extract::State;
 use axum::http::{HeaderMap, StatusCode, header};
 use axum::routing::post;
 use chrono::{DateTime, Utc};
-use oversight_core::config::PangolinWebhookSource;
+use oversight_core::api::{CheckSpec, CheckStatus, EventFilter, EventQuery};
 use oversight_core::event::{Category, Event, Outcome, Severity};
 use oversight_store::WriteBatch;
 use serde::{Deserialize, Serialize};
@@ -36,13 +39,19 @@ use tokio::sync::Mutex;
 
 use super::audit::{self, LogRow, Positions, int, position_key};
 use super::db::PangolinDb;
-use crate::{BoxFuture, Source, SourceContext, http};
+use oversight_integration::{BoxFuture, Source, SourceContext, http};
 
 /// Largest request body accepted
 const MAX_BODY: usize = 16 * 1024 * 1024;
 
 /// How often rejected tokens are logged at most, so they can't flood the log
 const REJECTED_LOG: Duration = Duration::from_secs(60);
+
+/// How long a `stream.gap` event keeps the source's `stream.<id>` check at `warn`
+const GAP_WARN: chrono::Duration = chrono::Duration::hours(24);
+
+/// How often the `stream.<id>` check is looked at again, so it turns `ok` on its own
+const GAP_CHECK_EVERY: Duration = Duration::from_secs(60);
 
 pub struct PangolinWebhook {
     config: PangolinWebhookSource,
@@ -75,6 +84,19 @@ impl Source for PangolinWebhook {
                 }),
                 None => Progress::default(),
             };
+            if self.config.detect_gaps {
+                update_gap_check(&ctx, &self.config.id).await;
+                let (ctx, id) = (ctx.clone(), self.config.id.clone());
+                tokio::spawn(async move {
+                    let mut every = tokio::time::interval(GAP_CHECK_EVERY);
+                    loop {
+                        tokio::select! {
+                            _ = ctx.shutdown.cancelled() => return,
+                            _ = every.tick() => update_gap_check(&ctx, &id).await,
+                        }
+                    }
+                });
+            }
             let listener = bind(self.config.listen)?;
             tracing::info!(source = %self.config.id, "listening on {}", self.config.listen);
             let app = router(Arc::new(Shared::new(self.clone(), ctx.clone(), progress)));
@@ -82,6 +104,32 @@ impl Source for PangolinWebhook {
             Ok(())
         })
     }
+}
+
+/// Set the `stream.<id>` check from the latest `stream.gap` event in the store
+async fn update_gap_check(ctx: &SourceContext, id: &str) {
+    let query = EventQuery {
+        filter: EventFilter { source: Some(id.into()), action: Some("stream.gap".into()), ..Default::default() },
+        limit: Some(1),
+        ..Default::default()
+    };
+    let now = Utc::now();
+    let (status, since, detail) = match ctx.store.events(query).await.map(|page| page.events.into_iter().next()) {
+        Ok(Some(gap)) if gap.ts + GAP_WARN > now => {
+            let missing = gap.attrs.get("missing").and_then(|v| v.as_i64()).unwrap_or(0);
+            let log_type = gap.attrs.get("log_type").and_then(|v| v.as_str()).unwrap_or("?");
+            (CheckStatus::Warn, gap.ts, format!("Pangolin dropped {missing} {log_type} row(s), see event {}", gap.id))
+        }
+        Ok(Some(gap)) => (CheckStatus::Ok, gap.ts + GAP_WARN, "no gaps in the last 24 hours".into()),
+        Ok(None) => (CheckStatus::Ok, now, "no gaps".into()),
+        Err(e) => (CheckStatus::Unknown, now, format!("can't read the store: {e}")),
+    };
+    let spec = CheckSpec {
+        id: format!("stream.{id}"),
+        kind: "stream".into(),
+        description: format!("no events dropped by Pangolin on the way to {id}"),
+    };
+    ctx.checks.set(spec, status, since, Some(detail));
 }
 
 /// Bind with `IP_FREEBIND`, so the address can be bound before it exists, e.g. a container
@@ -214,6 +262,9 @@ async fn receive(State(shared): State<Arc<Shared>>, headers: HeaderMap, body: Bo
                 if over_cap > 0 { format!(", {over_cap} denied request(s) over the hourly cap") } else { String::new() },
                 if gaps > 0 { format!(" ({gaps} stream gap event(s) included)") } else { String::new() },
             );
+            if gaps > 0 {
+                update_gap_check(&shared.ctx, &source).await;
+            }
             (StatusCode::OK, "ok\n")
         }
         Err(e) => {
@@ -301,7 +352,7 @@ mod tests {
 
     /// A synthetic batch shaped like Pangolin's default JSON array payload. Not a recording: the
     /// row columns follow Pangolin's audit-log tables, values are placeholders.
-    const SAMPLE: &str = include_str!("../../tests/fixtures/pangolin-batch.json");
+    const SAMPLE: &str = include_str!("../tests/fixtures/pangolin-batch.json");
 
     fn items() -> Vec<LogRow> {
         parse_body(SAMPLE.as_bytes()).unwrap()

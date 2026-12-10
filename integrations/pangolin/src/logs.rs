@@ -18,17 +18,17 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+use crate::config::PangolinLogsSource;
 use anyhow::Context;
 use chrono::Utc;
 use oversight_core::api::{CheckSpec, CheckStatus};
-use oversight_core::config::PangolinLogsSource;
 use oversight_store::WriteBatch;
 use serde::{Deserialize, Serialize};
 
 use super::audit::{self, LogRow, Positions};
 use super::db::{DbError, LogRetention, PangolinDb, Table};
 use super::webhook;
-use crate::{BoxFuture, LiveChecks, Source, SourceContext};
+use oversight_integration::{BoxFuture, LiveChecks, Source, SourceContext};
 
 /// Rows read from one table at a time. Pangolin's event streaming sends batches of 250.
 const BATCH: u32 = 250;
@@ -293,7 +293,7 @@ fn set_logging_check(checks: &LiveChecks, org: &LogRetention) {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::pangolin::testdb;
+    use crate::testdb;
     use oversight_core::api::{EventFilter, EventQuery};
     use oversight_store::Store;
     use tokio_util::sync::CancellationToken;

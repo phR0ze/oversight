@@ -625,7 +625,7 @@ checksum = "384b8ab6d37215f3c5301a95a4accb5d64aa607f1fcb26a11b5303878451b4fe"
 
 [[package]]
 name = "oversight-agent"
-version = "0.6.0"
+version = "0.7.0"
 dependencies = [
  "anyhow",
  "axum",
@@ -633,7 +633,8 @@ dependencies = [
  "futures-util",
  "oversight-client",
  "oversight-core",
- "oversight-sources",
+ "oversight-integration",
+ "oversight-registry",
  "oversight-store",
  "rusqlite",
  "rustix",
@@ -647,7 +648,7 @@ dependencies = [
 
 [[package]]
 name = "oversight-cli"
-version = "0.6.0"
+version = "0.7.0"
 dependencies = [
  "anyhow",
  "chrono",
@@ -655,7 +656,7 @@ dependencies = [
  "oversight-agent",
  "oversight-client",
  "oversight-core",
- "oversight-sources",
+ "oversight-registry",
  "serde",
  "serde_json",
  "tokio",
@@ -666,7 +667,7 @@ dependencies = [
 
 [[package]]
 name = "oversight-client"
-version = "0.6.0"
+version = "0.7.0"
 dependencies = [
  "chrono",
  "http-body-util",
@@ -682,7 +683,7 @@ dependencies = [
 
 [[package]]
 name = "oversight-core"
-version = "0.6.0"
+version = "0.7.0"
 dependencies = [
  "chrono",
  "schemars",
@@ -694,18 +695,38 @@ dependencies = [
 ]
 
 [[package]]
-name = "oversight-sources"
-version = "0.6.0"
+name = "oversight-integration"
+version = "0.7.0"
 dependencies = [
  "anyhow",
  "axum",
  "chrono",
- "futures-util",
  "hyper",
  "hyper-util",
  "oversight-core",
  "oversight-store",
+ "schemars",
+ "serde",
+ "serde_json",
+ "tokio",
+ "tokio-util",
+ "tracing",
+]
+
+[[package]]
+name = "oversight-pangolin"
+version = "0.7.0"
+dependencies = [
+ "anyhow",
+ "axum",
+ "chrono",
+ "clap",
+ "futures-util",
+ "oversight-core",
+ "oversight-integration",
+ "oversight-store",
  "rusqlite",
+ "schemars",
  "serde",
  "serde_json",
  "socket2",
@@ -718,8 +739,19 @@ dependencies = [
 ]
 
 [[package]]
+name = "oversight-registry"
+version = "0.7.0"
+dependencies = [
+ "oversight-core",
+ "oversight-integration",
+ "oversight-pangolin",
+ "schemars",
+ "serde_json",
+]
+
+[[package]]
 name = "oversight-store"
-version = "0.6.0"
+version = "0.7.0"
 dependencies = [
  "chrono",
  "oversight-core",

@@ -1,23 +1,19 @@
 [workspace]
 resolver = "3"
-members = [
-    "crates/core",
-    "crates/store",
-    "crates/sources",
-    "crates/agent",
-    "crates/client",
-    "crates/cli",
-]
+# Every directory under integrations/ is an integration, see "Integrations" in docs/design.md
+members = ["crates/*", "integrations/*"]
 
 [workspace.package]
-version = "0.6.0"
+version = "0.7.0"
 edition = "2024"
 license = "MIT"
 
 [workspace.dependencies]
 oversight-core = { path = "crates/core" }
 oversight-store = { path = "crates/store" }
-oversight-sources = { path = "crates/sources" }
+oversight-integration = { path = "crates/integration" }
+oversight-registry = { path = "crates/registry" }
+oversight-pangolin = { path = "integrations/pangolin" }
 oversight-agent = { path = "crates/agent" }
 oversight-client = { path = "crates/client" }
 anyhow = "1"

@@ -38,7 +38,7 @@ schema:
 # Throwaway data dir, config, stand-in Pangolin database and socket for `just run`
 data := "/tmp/oversight-dev"
 pangolin := data + "/pangolin.sqlite"
-fixtures := justfile_directory() + "/crates/sources/tests/fixtures"
+fixtures := justfile_directory() + "/integrations/pangolin/tests/fixtures"
 
 # Run a local agent polling a stand-in Pangolin database (stop with Ctrl-C)
 run:

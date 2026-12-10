@@ -3,7 +3,7 @@
 { testers, writeText, python3, coreutils, util-linux, module }:
 let
   dbDir = "/var/lib/pangolin/db";
-  fixtures = ../crates/sources/tests/fixtures;
+  fixtures = ../integrations/pangolin/tests/fixtures;
 
   # A denied request carrying credentials in its query, headers and URL
   secretRow = writeText "secret-row.sql" ''
@@ -86,7 +86,10 @@ testers.runNixOSTest {
     with subtest("logs, status and online clients come through the helper"):
         machine.succeed("systemctl start fake-pangolin.service")
         machine.wait_for_file("${dbDir}/db.sqlite-shm")
-        machine.wait_until_succeeds("journalctl -u oversight | grep 'starting request logs'")
+        # Every table first, or rows written before its first read count as history. The first lookup
+        # after the database appears can reach a helper started before it and fail, delaying a table.
+        for log_type in ["access", "action", "connection", "request"]:
+            machine.wait_until_succeeds(f"journalctl -u oversight | grep 'starting {log_type} logs'")
         machine.wait_until_succeeds("journalctl -u oversight | grep 'starting at status row'")
         run_sql("${fixtures}/pangolin-rows.sql")
         # Rows are committed one by one, so a table read just before its rows waits for the next poll

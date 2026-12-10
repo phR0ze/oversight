@@ -3,12 +3,10 @@
 //!
 //! - `source.<id>` (kind `source`): `unknown` until the source has run for a moment, then `ok`;
 //!   `crit` while it is failing and being restarted.
-//! - `stream.<id>` (kind `stream`), for a Pangolin webhook with gap detection: `warn` for 24 hours
-//!   after a `stream.gap` event, `ok` otherwise.
 //! - `store.size` (kind `store`): `warn` for 24 hours after data was deleted early because the
 //!   database reached its size limit (a `store.trimmed` event), `ok` otherwise.
 //! - `disk.data` (kind `disk`): free space where the database lives.
-//! - Checks sources report on what they watch, e.g. `site.<id>` from a Pangolin status source.
+//! - Checks sources report on what they watch, e.g. a site's status, kept by each integration.
 //!
 //! State is kept in memory: after a restart every source starts over at `unknown`, and sources
 //! restore their own checks. The store and disk are looked at whenever the checks are read.
@@ -20,14 +18,14 @@ use std::sync::{Arc, Mutex};
 use chrono::{DateTime, Duration, Utc};
 use oversight_core::AgentConfig;
 use oversight_core::api::{Check, CheckSpec, CheckStatus, EventFilter, EventQuery};
-use oversight_core::config::{SELF_SOURCE, SourceConfig};
+use oversight_core::config::SELF_SOURCE;
 use oversight_core::event::Event;
-use oversight_sources::LiveChecks;
+use oversight_integration::LiveChecks;
 use oversight_store::Store;
 
 use crate::retention;
 
-/// How long a `stream.gap` or `store.trimmed` event keeps its check at `warn`
+/// How long a `store.trimmed` event keeps its check at `warn`
 const EVENT_WARN: Duration = Duration::hours(24);
 
 const STORE_CHECK: &str = "store.size";
@@ -38,8 +36,6 @@ const GIB: u64 = 1024 * 1024 * 1024;
 #[derive(Clone)]
 pub struct Checks {
     sources: Arc<Mutex<BTreeMap<String, Check>>>,
-    /// Webhook sources whose gaps are reported
-    gap_sources: Vec<String>,
     data_dir: PathBuf,
     /// The database's size limit in bytes
     max_bytes: u64,
@@ -69,7 +65,6 @@ impl Checks {
             .collect();
         Self {
             sources: Arc::new(Mutex::new(sources)),
-            gap_sources: gap_sources(config),
             data_dir: config.data_dir.clone(),
             max_bytes: retention::max_bytes(config.retention.effective(config.role)),
             disk: Arc::new(Mutex::new((CheckStatus::Unknown, started))),
@@ -98,28 +93,10 @@ impl Checks {
     /// Every check's current state
     pub async fn current(&self, store: &Store) -> Vec<Check> {
         let mut checks: Vec<Check> = self.sources.lock().expect("checks lock").values().cloned().collect();
-        for source in &self.gap_sources {
-            checks.push(self.stream_check(store, source).await);
-        }
         checks.push(self.store_check(store).await);
         checks.push(self.disk_check());
         checks.extend(self.live.checks());
         checks
-    }
-
-    async fn stream_check(&self, store: &Store, source: &str) -> Check {
-        let (status, since, detail) = match latest(store, Some(source), "stream.gap").await {
-            Ok(Some(gap)) if warns(&gap) => {
-                let missing = gap.attrs.get("missing").and_then(|v| v.as_i64()).unwrap_or(0);
-                let log_type = gap.attrs.get("log_type").and_then(|v| v.as_str()).unwrap_or("?");
-                let detail = format!("Pangolin dropped {missing} {log_type} row(s), see event {}", gap.id);
-                (CheckStatus::Warn, gap.ts, detail)
-            }
-            Ok(Some(gap)) => (CheckStatus::Ok, gap.ts + EVENT_WARN, "no gaps in the last 24 hours".into()),
-            Ok(None) => (CheckStatus::Ok, self.started, "no gaps".into()),
-            Err(e) => (CheckStatus::Unknown, Utc::now(), format!("can't read the store: {e}")),
-        };
-        Check { id: stream_check(source), kind: "stream".into(), status, since, detail: Some(detail) }
     }
 
     async fn store_check(&self, store: &Store) -> Check {
@@ -204,11 +181,6 @@ pub fn manifest(config: &AgentConfig) -> Vec<CheckSpec> {
             description: format!("source {} is running", s.id()),
         })
         .collect();
-    specs.extend(gap_sources(config).into_iter().map(|id| CheckSpec {
-        id: stream_check(&id),
-        kind: "stream".into(),
-        description: format!("no events dropped by Pangolin on the way to {id}"),
-    }));
     specs.push(CheckSpec {
         id: STORE_CHECK.into(),
         kind: "store".into(),
@@ -222,23 +194,8 @@ pub fn manifest(config: &AgentConfig) -> Vec<CheckSpec> {
     specs
 }
 
-fn gap_sources(config: &AgentConfig) -> Vec<String> {
-    config
-        .sources
-        .iter()
-        .filter_map(|s| match s {
-            SourceConfig::PangolinWebhook(w) if w.detect_gaps => Some(w.id.clone()),
-            _ => None,
-        })
-        .collect()
-}
-
 fn source_check(id: &str) -> String {
     format!("source.{id}")
-}
-
-fn stream_check(id: &str) -> String {
-    format!("stream.{id}")
 }
 
 #[cfg(test)]

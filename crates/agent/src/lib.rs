@@ -9,9 +9,9 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use anyhow::Context;
-use oversight_core::AgentConfig;
 use oversight_core::api::CheckStatus;
-use oversight_sources::{Source, SourceContext};
+use oversight_integration::{Source, SourceContext};
+use oversight_registry::Config;
 use oversight_store::Store;
 use tokio::task::JoinSet;
 use tokio_util::sync::CancellationToken;
@@ -27,14 +27,14 @@ const HEALTHY_AFTER: Duration = Duration::from_secs(2);
 pub const DB_FILE: &str = "events.db";
 
 /// Run the agent until `shutdown` is cancelled
-pub async fn run(config: AgentConfig, shutdown: CancellationToken) -> anyhow::Result<()> {
+pub async fn run(config: Config, shutdown: CancellationToken) -> anyhow::Result<()> {
+    // Build every source before starting any, so a bad one fails startup as a whole
+    let sources = config.sources.iter().map(|s| s.build()).collect::<anyhow::Result<Vec<_>>>()?;
+    let config = config.agent;
     create_private_dir(&config.data_dir)
         .with_context(|| format!("creating data directory {}", config.data_dir.display()))?;
     let store = Store::open(config.data_dir.join(DB_FILE))
         .with_context(|| format!("opening store in {}", config.data_dir.display()))?;
-
-    // Build every source before starting any, so a bad one fails startup as a whole
-    let sources = config.sources.iter().map(oversight_sources::build).collect::<anyhow::Result<Vec<_>>>()?;
 
     let listener = bind_socket(&config.socket)?;
     tracing::info!(

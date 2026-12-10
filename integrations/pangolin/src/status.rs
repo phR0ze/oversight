@@ -16,10 +16,10 @@ use std::collections::HashMap;
 use std::sync::Arc;
 use std::time::Duration;
 
+use crate::config::PangolinStatusSource;
 use anyhow::Context;
 use chrono::{DateTime, Utc};
 use oversight_core::api::{CheckSpec, CheckStatus};
-use oversight_core::config::PangolinStatusSource;
 use oversight_core::event::{Category, Entity, Event, Outcome, Severity};
 use oversight_store::WriteBatch;
 use serde::{Deserialize, Serialize};
@@ -27,7 +27,7 @@ use serde_json::{Map, Value};
 
 use super::audit::{int, str_};
 use super::db::{DbError, Ids, MAX_ROWS, Names, PangolinDb, Status, Table};
-use crate::{BoxFuture, LiveChecks, Source, SourceContext};
+use oversight_integration::{BoxFuture, LiveChecks, Source, SourceContext};
 
 pub struct PangolinStatus {
     config: PangolinStatusSource,
@@ -331,7 +331,7 @@ fn check_status(status: &str) -> CheckStatus {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::pangolin::testdb;
+    use crate::testdb;
     use oversight_core::api::{EventFilter, EventQuery};
     use oversight_store::Store;
     use tokio_util::sync::CancellationToken;
