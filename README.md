@@ -1,3 +1,10 @@
+<p align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="assets/logo/mark-dark.svg">
+    <img src="assets/logo/mark-light.svg" width="96" alt="oversight logo">
+  </picture>
+</p>
+
 # oversight
 
 Health and security monitoring for a small fleet of self-hosted Linux machines, with a Rust agent,
