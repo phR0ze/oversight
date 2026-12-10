@@ -20,6 +20,7 @@ of this document are still plans.
 - [Query API](#query-api)
 - [Command line client](#command-line-client)
 - [Alert delivery](#alert-delivery)
+- [Maintenance windows](#maintenance-windows)
 - [Security](#security)
 - [Declarative configuration](#declarative-configuration)
 - [Platforms and distribution](#platforms-and-distribution)
@@ -556,6 +557,33 @@ Considered and rejected:
   Android, but adds a third-party relay and a distributor app.
 - **Firebase Cloud Messaging**: most battery efficient, but requires Google.
 
+## Maintenance windows
+
+**Decision: known downtime is declared in the config and applied when events are read, never when
+they are collected.** Everything is recorded as it happens; a window only changes what asks for
+attention. Example: a nightly backup that stops a service, which Pangolin then reports unhealthy.
+
+```json
+"maintenance": [
+  { "id": "media-backup", "start": "01:00", "durationMins": 30,
+    "match": { "host": "vps-a", "targets": ["*media*"] } }
+]
+```
+
+- **Recurring windows**: a start time and length, daily or on the given `days`, in the local time of
+  the agent applying them. `match` narrows by host, source and target name (globs); a check matches
+  through the entity it watches.
+- **Collection is untouched**: sources, storage, checkpoints and check states ignore windows.
+- **Applied when read**: query results mark a matching event with the window's `maintenance` ID,
+  computed rather than stored, so a window added later also marks the past nights it covers. A
+  check keeps its true status and carries the ID while it is not `ok` inside a window.
+- **Ignored where attention goes**: `oversight status` leaves marked events out of its warn and crit
+  list and counts them separately, `oversight events` can hide them, and notifications skip them.
+- **The window's end is the guard**: a check still not `ok` when its window ends is no longer
+  covered and alerts as usual, so a stuck backup isn't hidden. Pick a length with some margin.
+- **Finding candidates**: a repeated downtime shows as the same time every day in
+  `oversight events --action resource.unhealthy --since 7d`.
+
 ## Security
 
 ### Transport
@@ -814,11 +842,32 @@ the edge's network produces a "silent" event, and its queued events arrive once 
 ## After v1
 - Android app (Kotlin foreground service + UniFFI) and Linux desktop app.
 - Alert delivery to devices.
-- Remaining sources: journal, D-Bus, `cscli`/CrowdSec API, file tail, backups, containers.
+- Maintenance windows (see [Maintenance windows](#maintenance-windows)).
+- Journal source, starting with sshd (the first source after v1, see [SSH](#ssh)).
+- Remaining sources: D-Bus, `cscli`/CrowdSec API, file tail, backups, containers.
 - Origin signatures, raw-payload drill-in through the edge.
 - Terminal dashboard (`oversight tui`).
 - Cross-checking edge absence against the tunnel's own state (the `site.<id>` checks from M2.3).
 - Pangolin's SSH and AI session logs, read from Pangolin's database like the audit logs.
+
+### SSH
+**Decision: sshd is covered by the journal source, as the first source after v1.** Until then the
+existing daily digest keeps counting SSH rejects (see [Interim alerting](#interim-alerting)).
+- **Logins are events.** `Accepted publickey …` becomes an `auth`/`login` success with the user,
+  origin and the key's type and SHA256 fingerprint in `attrs`. An optional per-host allowlist of
+  fingerprints in the config makes a login with any other key `crit`.
+- **Rejections are events.** An existing user refused by `AllowGroups`, `DenyUsers` or
+  `PermitRootLogin` (`User … not allowed because …`) is a failure at `notice`; `Invalid user` a
+  failure at `info`.
+- **Scanner noise is counted, not stored.** Penalties, kex and MAC negotiation failures,
+  `[preauth]` closes and timeouts become hourly counters, since anyone can trigger them.
+- **No sshd silence check.** A quiet sshd is normal on a key-only port. Broken logging shows
+  instead as the journal source's `source.<id>` check failing, or as the journal as a whole getting
+  no new entries.
+- **sshd down** comes from the D-Bus source's per-unit checks, not from the journal.
+- **The agent doesn't read the journal itself.** Membership of `systemd-journal` would give it
+  every log on the host, so a confined helper passes it only the lines of the units it watches,
+  like the `pangolin-db` helper for Pangolin's database.
 
 ## Interim alerting
 
@@ -850,3 +899,6 @@ Use placeholders instead: `example.com` and its subdomains, `192.168.x.x` / `10.
 documentation ranges (`192.0.2.0/24`, `198.51.100.0/24`, `203.0.113.0/24`), and generic hostnames
 like `vps-a`, `vps-b` and `homelab`. Real values belong in the deploying NixOS configuration's
 encrypted secrets and arguments, not here.
+
+Notifications, once alert delivery exists, carry counts, host names and key fingerprints, never IP
+addresses or usernames: those stay in the events, on the user's own hosts.
