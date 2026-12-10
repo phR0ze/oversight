@@ -167,7 +167,7 @@ testers.runNixOSTest {
 
     with subtest("files and sockets are private"):
         assert machine.succeed("stat -c '%a %U' /var/lib/oversight").split() == ["700", "oversight"]
-        for f in ["events.db", "events.db-wal", "events.db-shm"]:
+        for f in ["events.db", "events.db-wal", "events.db-shm", "identity.key"]:
             assert machine.succeed(f"stat -c '%a %U' /var/lib/oversight/{f}").split() == ["600", "oversight"], f
         assert machine.succeed("stat -c '%a %U' /run/oversight-pangolin-db/socket").split() == ["600", "oversight"]
         assert machine.succeed("stat -c '%a %G' /run/oversight/oversight.sock").split() == ["660", "oversight"]
@@ -175,6 +175,12 @@ testers.runNixOSTest {
         # Members of the group may query the agent but not the database helper
         machine.fail("runuser -u alice -- ${python3.interpreter} -c "
           "'import socket; socket.socket(socket.AF_UNIX).connect(\"/run/oversight-pangolin-db/socket\")'")
+
+    with subtest("the agent has a post-quantum identity key"):
+        pin = machine.succeed("runuser -u alice -- oversight identity").strip()
+        assert pin.startswith("mldsa87:"), pin
+        assert machine.succeed("oversight identity --key /var/lib/oversight/identity.key").strip() == pin
+        machine.fail("runuser -u alice -- oversight identity --key /var/lib/oversight/identity.key")
 
     with subtest("checks"):
         machine.succeed("runuser -u alice -- oversight checks --json | jq -e "
@@ -190,6 +196,8 @@ testers.runNixOSTest {
     with subtest("state from a version that ran as root is taken over"):
         before = len(events())
         machine.succeed("systemctl stop oversight.service")
+        # Versions that ran as root predate identity keys
+        machine.succeed("rm /var/lib/oversight/identity.key")
         machine.succeed("chown -R root:root /var/lib/oversight; chmod 755 /var/lib/oversight; chmod 644 /var/lib/oversight/*")
         machine.succeed("systemctl start oversight.service")
         machine.wait_until_succeeds("runuser -u alice -- oversight status")
@@ -197,6 +205,7 @@ testers.runNixOSTest {
         run_sql("${secretRow}")
         machine.wait_until_succeeds(f"runuser -u alice -- oversight events --json | jq -s -e 'length == {before + 1}'")
         assert machine.succeed("stat -c '%a %U' /var/lib/oversight/events.db").split() == ["600", "oversight"]
+        assert machine.succeed("stat -c '%a %U' /var/lib/oversight/identity.key").split() == ["600", "oversight"]
 
     print(machine.succeed("systemd-analyze security --no-pager oversight.service oversight-pangolin-db.service | cat"))
   '';

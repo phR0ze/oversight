@@ -14,6 +14,8 @@ use std::path::{Path, PathBuf};
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
+use crate::key::KeyAlgorithm;
+
 /// The only config format version this agent understands
 pub const CONFIG_VERSION: u32 = 1;
 
@@ -42,6 +44,10 @@ pub struct AgentConfig {
 
     #[serde(default)]
     pub retention: Retention,
+
+    /// Algorithms for the agent's identity key and its mTLS connections
+    #[serde(default)]
+    pub tls: TlsConfig,
 
     /// Event sources to run
     #[serde(default)]
@@ -113,6 +119,69 @@ impl Retention {
             }),
         }
     }
+}
+
+/// Algorithms for mTLS and identity keys. The defaults follow CNSA 2.0; only post-quantum key
+/// exchange and 256-bit ciphers can be named at all. TLS 1.3 is the only version.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct TlsConfig {
+    /// Key exchange groups, most preferred first (default: `MLKEM1024`)
+    #[serde(default = "default_key_exchange")]
+    pub key_exchange: Vec<KeyExchange>,
+
+    /// TLS 1.3 cipher suites, most preferred first (default: `TLS_AES_256_GCM_SHA384`)
+    #[serde(default = "default_cipher_suites")]
+    pub cipher_suites: Vec<CipherSuite>,
+
+    /// Identity key algorithms accepted from peers. The first is used when this agent creates its
+    /// own key. (default: `mldsa87`)
+    #[serde(default = "default_key_algorithms")]
+    pub key_algorithms: Vec<KeyAlgorithm>,
+}
+
+impl Default for TlsConfig {
+    fn default() -> Self {
+        Self {
+            key_exchange: default_key_exchange(),
+            cipher_suites: default_cipher_suites(),
+            key_algorithms: default_key_algorithms(),
+        }
+    }
+}
+
+fn default_key_exchange() -> Vec<KeyExchange> {
+    vec![KeyExchange::Mlkem1024]
+}
+
+fn default_cipher_suites() -> Vec<CipherSuite> {
+    vec![CipherSuite::Aes256GcmSha384]
+}
+
+fn default_key_algorithms() -> Vec<KeyAlgorithm> {
+    vec![KeyAlgorithm::Mldsa87]
+}
+
+/// A post-quantum TLS key exchange group, by its IANA name
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, JsonSchema)]
+pub enum KeyExchange {
+    /// ML-KEM-1024 alone, as CNSA 2.0 requires
+    #[serde(rename = "MLKEM1024")]
+    Mlkem1024,
+    /// X25519 combined with ML-KEM-768, for peers without ML-KEM-1024
+    #[serde(rename = "X25519MLKEM768")]
+    X25519Mlkem768,
+}
+
+/// A TLS 1.3 cipher suite with a 256-bit key, by its IANA name
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, JsonSchema)]
+pub enum CipherSuite {
+    /// AES-256-GCM, as CNSA 2.0 requires
+    #[serde(rename = "TLS_AES_256_GCM_SHA384")]
+    Aes256GcmSha384,
+    /// ChaCha20-Poly1305, for hardware without AES instructions (not CNSA 2.0)
+    #[serde(rename = "TLS_CHACHA20_POLY1305_SHA256")]
+    Chacha20Poly1305Sha256,
 }
 
 /// One event source as written: `type` picks the integration that reads it, `id` names it, and the
@@ -222,6 +291,11 @@ impl AgentConfig {
             }
         }
 
+        let t = &self.tls;
+        check_list(&mut problems, "tls.keyExchange", &t.key_exchange);
+        check_list(&mut problems, "tls.cipherSuites", &t.cipher_suites);
+        check_list(&mut problems, "tls.keyAlgorithms", &t.key_algorithms);
+
         let mut ids = HashSet::new();
         for source in &self.sources {
             let id = source.id();
@@ -238,6 +312,15 @@ impl AgentConfig {
         }
 
         problems
+    }
+}
+
+/// An algorithm list needs at least one entry, each named once
+fn check_list<T: Eq + std::hash::Hash>(problems: &mut Vec<String>, name: &str, list: &[T]) {
+    if list.is_empty() {
+        problems.push(format!("{name} must name at least one algorithm"));
+    } else if list.iter().collect::<HashSet<_>>().len() != list.len() {
+        problems.push(format!("{name} names an algorithm more than once"));
     }
 }
 
@@ -330,5 +413,49 @@ mod tests {
         ] {
             assert!(all.contains(expected), "missing {expected:?} in:\n{all}");
         }
+    }
+
+    #[test]
+    fn tls_defaults_follow_cnsa_2() {
+        let c = parse(json!({ "version": 1, "host": "vps-a", "role": "hub" })).unwrap();
+        assert_eq!(c.tls.key_exchange, vec![KeyExchange::Mlkem1024]);
+        assert_eq!(c.tls.cipher_suites, vec![CipherSuite::Aes256GcmSha384]);
+        assert_eq!(c.tls.key_algorithms, vec![KeyAlgorithm::Mldsa87]);
+
+        let c = parse(json!({ "version": 1, "host": "vps-a", "role": "hub", "tls": {
+            "keyExchange": ["MLKEM1024", "X25519MLKEM768"],
+            "cipherSuites": ["TLS_AES_256_GCM_SHA384", "TLS_CHACHA20_POLY1305_SHA256"],
+            "keyAlgorithms": ["mldsa87", "p384"]
+        }}))
+        .unwrap();
+        assert_eq!(c.tls.key_algorithms, vec![KeyAlgorithm::Mldsa87, KeyAlgorithm::P384]);
+    }
+
+    #[test]
+    fn weak_tls_algorithms_cannot_be_named() {
+        for tls in [
+            json!({ "keyExchange": ["X25519"] }),
+            json!({ "keyExchange": ["secp256r1"] }),
+            json!({ "cipherSuites": ["TLS_AES_128_GCM_SHA256"] }),
+            json!({ "keyAlgorithms": ["ed25519"] }),
+            json!({ "keyAlgorithms": ["p256"] }),
+        ] {
+            let r = parse(json!({ "version": 1, "host": "vps-a", "role": "hub", "tls": tls }));
+            assert!(matches!(r, Err(ConfigError::Parse(_))), "{tls} was accepted");
+        }
+    }
+
+    #[test]
+    fn tls_lists_must_be_usable() {
+        let p = problems(json!({ "version": 1, "host": "vps-a", "role": "hub", "tls": {
+            "keyExchange": [], "keyAlgorithms": ["p384", "p384"]
+        }}));
+        assert_eq!(
+            p,
+            vec![
+                "tls.keyExchange must name at least one algorithm".to_owned(),
+                "tls.keyAlgorithms names an algorithm more than once".into(),
+            ]
+        );
     }
 }

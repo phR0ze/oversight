@@ -3,7 +3,7 @@
 Oversight collects health and security events from a small fleet of self-hosted Linux machines,
 stores them, and serves them to a command line client and (later) a mobile and desktop app.
 
-Status: **in development**. M0 to M2.1 are built (see [v1 milestones](#v1-milestones)); later parts
+Status: **in development**. M0 to M2.3 are built (see [v1 milestones](#v1-milestones)); later parts
 of this document are still plans.
 
 > All hostnames, domains and addresses in this document are placeholders (`example.com`,
@@ -394,6 +394,7 @@ oversight events -f --category security               # live tail, reconnecting 
 oversight show <event-id>                             # drill-in, including raw payload
 oversight stats --by action --bucket 1h --since 7d    # tables, sparklines on a terminal
 oversight checks [--failing]
+oversight identity [--key <file>]                     # the agent's key pin, for allowlists
 oversight pair                                        # create a client key / pairing code
 oversight config validate <file>                      # used by the Nix build
 ```
@@ -461,7 +462,11 @@ attention. Example: a nightly backup that stops a service, which Pangolin then r
 ### Transport
 - **mTLS on every connection**: client to hub, edge to hub, hub to hub. Both sides pin keys. TLS 1.3
   only.
-- **rustls with the `ring` provider**, chosen over `aws-lc-rs` for its lighter build. No OpenSSL.
+- **rustls with the `aws-lc-rs` provider**, the only rustls provider with ML-KEM and ML-DSA. No
+  OpenSSL. `ring` was chosen first for its lighter build, but has no post-quantum algorithms (see
+  [Cryptography](#cryptography)).
+- **No session resumption or early data**: every connection checks its peer's key afresh, so a key
+  removed from the allowlist is refused on its next connection.
 - **Port 9873/tcp** by default, configurable. The NixOS module opens it in the firewall only with
   `openFirewall = true`.
 - **Bounded before authentication**: every network listener limits connections, header and total
@@ -469,6 +474,32 @@ attention. Example: a nightly backup that stops a service, which Pangolin then r
   0.4.0).
 - **Access is recorded**: remote connections and rejected keys become events, with rejections
   summarized so they can't flood the store. Removing a key also closes its open streams.
+
+### Cryptography
+**Decision: follow CNSA 2.0**, as the NSA urged in its December 2026 post-quantum advisory, and
+treat 256-bit elliptic curves as suspect. Every algorithm is in the agent config's `tls` section,
+with compliant defaults, and the config can't name anything weaker: classical key exchange, AES-128,
+Ed25519 and P-256 have no config value at all.
+
+| Use                             | Default                  | Also allowed                   | Never                           |
+| ------------------------------- | ------------------------ | ------------------------------ | ------------------------------- |
+| TLS version                     | 1.3                      |                                | 1.2 and older (not compiled in) |
+| Key exchange (`keyExchange`)    | `MLKEM1024`              | `X25519MLKEM768`               | X25519, P-256 or P-384 alone    |
+| Cipher suite (`cipherSuites`)   | `TLS_AES_256_GCM_SHA384` | `TLS_CHACHA20_POLY1305_SHA256` | AES-128                         |
+| Identity keys (`keyAlgorithms`) | ML-DSA-87 (`mldsa87`)    | ECDSA P-384 (`p384`)           | Ed25519, P-256                  |
+| Key pins                        | SHA-384                  |                                |                                 |
+
+Known gaps, stated rather than filled with classical algorithms:
+- **No ML-KEM-1024 hybrid**: rustls offers ML-KEM only alone or as X25519MLKEM768 and
+  SecP256r1MLKEM768, so the default is ML-KEM-1024 alone. That is CNSA 2.0 exactly, but without a
+  classical half to fall back on if ML-KEM breaks. Switch to SecP384r1MLKEM1024 once rustls has it.
+- **No hybrid signatures**: no TLS library supports composite ML-DSA certificates yet, so identity
+  keys are ML-DSA-87 alone.
+- **ChaCha20 is not CNSA 2.0.** It's allowed only for hardware without AES instructions.
+
+The configs are built in `oversight-tls`, whose tests run real handshakes in memory and check that
+the defaults are negotiated and that clients offering only classical key exchange, AES-128 or an
+unknown key are refused.
 
 ### Privileges
 - **The agent runs as its own user with no capabilities**, in a read-only system, and writes only its
@@ -508,18 +539,23 @@ trusted than the reverse proxy itself.
   raw payload is forwarded through the edge's existing outbound connection.
 
 ### Identity and trust
-- **Every agent has its own Oversight identity key**, hubs and edges alike, passed through systemd
-  `LoadCredential`. Edges reusing their SSH host key was decided against: a compromised agent could
-  then impersonate the host over SSH.
-- **Pinning**: self-signed certificates, with only the ed25519 public key compared. Nothing expires
-  and no CA is needed.
+- **Every agent has its own Oversight identity key**, hubs and edges alike. The agent creates it
+  on first start as `identity.key` (PKCS#8 PEM, mode 0600) in its data directory, and it never
+  leaves the host: only its pin goes into Nix. Keeping private keys out of the configuration
+  repository also keeps them out of its encrypted secrets, which anyone with a copy of the repository
+  can keep and attack later. Edges reusing their SSH host key was decided against: a compromised
+  agent could then impersonate the host over SSH.
+- **Pinning**: self-signed certificates, with only the key compared, by its pin:
+  `<algorithm>:<SHA-384 of the DER SubjectPublicKeyInfo, unpadded URL-safe base64>`, e.g.
+  `mldsa87:3q2-...`. Naming the algorithm lets a key be replaced by one of another algorithm. Nothing
+  expires and no CA is needed. `oversight identity` prints the local agent's pin.
 - **A key is tied to the hosts it may report for.** A hub rejects events whose `host` isn't the
   sending edge's own, and takes events of other hosts only from a peer hub, so one compromised edge
   can't forge another's history.
 - **Phones** generate their key on the device. It is stored encrypted under an Android Keystore
   wrapping key. Only the public key leaves the device.
-- **CLI users** get a key from `oversight pair`, or from sops on Linux. A key file other users can
-  read is refused.
+- **CLI users** get a key from `oversight pair`, or from sops on Linux, with post-quantum age
+  recipients only. A key file other users can read is refused.
 - **Hubs authorize by a declared allowlist** of edge, peer and client public keys, like
   `authorized_keys`. Each host's build stays self-contained, with no cross-host evaluation.
 
@@ -568,6 +604,7 @@ existing installs.
 | Crate                  | Contents                                                                    |
 | ---------------------- | --------------------------------------------------------------------------- |
 | `core`                 | event, metric and check types; query and wire types; the agent-wide config  |
+| `tls`                  | identity keys, key pins, post-quantum rustls configs                        |
 | `store`                | SQLite schema and migrations, rollups, search, retention                    |
 | `integration`          | the contract integrations implement, the source context, HTTP and redaction |
 | `registry`             | the integrations built in, the config they read together, its schema        |
@@ -651,6 +688,17 @@ events.
 
 **Done when** the staging VM runs a week of real Pangolin deliveries on it.
 
+### M2.2: Post-quantum cryptography
+**Status: built** (v0.8.0), tested locally and in a NixOS VM.
+
+- [Cryptography](#cryptography) policy following CNSA 2.0, with the `tls` config section.
+- `oversight-tls`: identity keys (ML-DSA-87 by default, P-384 as fallback), key pins, and rustls
+  server and client configs on `aws-lc-rs` that check peers by pin.
+- The agent creates its identity key on first start; `oversight identity` and `status` show its pin.
+
+**Done when** in-memory handshakes negotiate TLS 1.3 with ML-KEM-1024, AES-256-GCM and ML-DSA-87
+keys, and refuse classical-only key exchange, AES-128, and unknown, Ed25519 or P-256 keys.
+
 ### M2.3: Pangolin from its database, verified on the Pangolin VPS
 **Status: built** (v0.5.0), tested locally and in a NixOS VM. Done once verified on the Pangolin
 VPS.
@@ -683,8 +731,7 @@ runs on the Pangolin VPS itself, alongside the existing receiver (see
 - the done-when checks of M1, M2 and M2.1 pass on the VPS too, which closes those milestones.
 
 ### M3: Remote access over mTLS
-- rustls (`ring`) mTLS listener on port 9873 (TLS 1.3, limits before authentication), hub identity
-  key from sops.
+- mTLS listener on port 9873 with the M2.2 configs, limits before authentication.
 - Client key allowlist declared in Nix; every allowed key may read everything. `oversight pair`
   creates a key and prints the Nix line for it.
 - Events for remote connections and rejected keys; removing a key closes its streams.

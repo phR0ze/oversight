@@ -26,6 +26,9 @@ const HEALTHY_AFTER: Duration = Duration::from_secs(2);
 /// Name of the event database inside the data directory
 pub const DB_FILE: &str = "events.db";
 
+/// Name of the identity key inside the data directory, created on first start
+pub const IDENTITY_FILE: &str = "identity.key";
+
 /// Run the agent until `shutdown` is cancelled
 pub async fn run(config: Config, shutdown: CancellationToken) -> anyhow::Result<()> {
     // Build every source before starting any, so a bad one fails startup as a whole
@@ -33,6 +36,12 @@ pub async fn run(config: Config, shutdown: CancellationToken) -> anyhow::Result<
     let config = config.agent;
     create_private_dir(&config.data_dir)
         .with_context(|| format!("creating data directory {}", config.data_dir.display()))?;
+    let (identity, created) =
+        oversight_tls::Identity::load_or_create(&config.data_dir.join(IDENTITY_FILE), &config.tls)
+            .context("loading the identity key")?;
+    if created {
+        tracing::info!(identity = %identity.pin(), "created a new identity key");
+    }
     let store = Store::open(config.data_dir.join(DB_FILE))
         .with_context(|| format!("opening store in {}", config.data_dir.display()))?;
 
@@ -41,6 +50,7 @@ pub async fn run(config: Config, shutdown: CancellationToken) -> anyhow::Result<
         host = %config.host,
         role = ?config.role,
         sources = sources.len(),
+        identity = %identity.pin(),
         "agent started, API on {}",
         config.socket.display()
     );
@@ -57,6 +67,7 @@ pub async fn run(config: Config, shutdown: CancellationToken) -> anyhow::Result<
 
     let app = api::router(api::ApiState {
         host: config.host.clone(),
+        identity: identity.pin().to_string(),
         store,
         checks,
         manifest: checks::manifest(&config),

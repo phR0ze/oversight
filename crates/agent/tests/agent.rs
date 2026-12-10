@@ -1,6 +1,7 @@
 //! The agent end to end: a webhook delivery goes in over TCP, the events come out through the
 //! client over the Unix socket.
 
+use std::os::unix::fs::PermissionsExt;
 use std::path::Path;
 use std::time::Duration;
 
@@ -314,7 +315,7 @@ async fn webhook_to_cli_round_trip() {
 }
 
 #[tokio::test]
-async fn events_survive_a_restart() {
+async fn events_and_identity_survive_a_restart() {
     let dir = tempfile::tempdir().unwrap();
     let port = free_port();
     let client = LocalClient::new(&config(dir.path(), port).agent.socket);
@@ -323,18 +324,36 @@ async fn events_survive_a_restart() {
     let agent = tokio::spawn(oversight_agent::run(config(dir.path(), port), shutdown.clone()));
     wait_for_socket(&client).await;
     assert_eq!(post(port, "s3cret", SAMPLE).await, 200);
+    let identity = client.health().await.unwrap().identity.expect("agent reports its identity");
+    assert!(identity.starts_with("mldsa87:"), "{identity}");
+    let key = config(dir.path(), port).agent.data_dir.join(oversight_agent::IDENTITY_FILE);
+    assert_eq!(std::fs::metadata(&key).unwrap().permissions().mode() & 0o777, 0o600);
     shutdown.cancel();
     agent.await.unwrap().unwrap();
 
     let shutdown = CancellationToken::new();
     let agent = tokio::spawn(oversight_agent::run(config(dir.path(), port), shutdown.clone()));
     wait_for_socket(&client).await;
+    // The identity key is kept, not replaced
+    assert_eq!(client.health().await.unwrap().identity, Some(identity));
     assert_eq!(client.events(&EventQuery::default()).await.unwrap().events.len(), 5);
     // The same batch again after the restart is still recognised as already stored
     assert_eq!(post(port, "s3cret", SAMPLE).await, 200);
     assert_eq!(client.events(&EventQuery::default()).await.unwrap().events.len(), 5);
     shutdown.cancel();
     agent.await.unwrap().unwrap();
+}
+
+#[tokio::test]
+async fn readable_identity_key_fails_startup() {
+    let dir = tempfile::tempdir().unwrap();
+    let config = config(dir.path(), free_port());
+    std::fs::create_dir_all(&config.agent.data_dir).unwrap();
+    let key = config.agent.data_dir.join(oversight_agent::IDENTITY_FILE);
+    std::fs::write(&key, "-----BEGIN PRIVATE KEY-----\n-----END PRIVATE KEY-----\n").unwrap();
+    std::fs::set_permissions(&key, std::fs::Permissions::from_mode(0o644)).unwrap();
+    let err = oversight_agent::run(config, CancellationToken::new()).await.unwrap_err();
+    assert!(format!("{err:#}").contains("may be read by other users"), "{err:#}");
 }
 
 #[tokio::test]

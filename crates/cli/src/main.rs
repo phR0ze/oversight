@@ -1,5 +1,5 @@
 //! The `oversight` binary: runs the agent (`oversight agent`) and queries it (`status`, `events`,
-//! `show`, `stats`, `checks`).
+//! `show`, `stats`, `checks`, `identity`).
 
 use std::path::PathBuf;
 use std::process::ExitCode;
@@ -63,6 +63,16 @@ enum Command {
         /// Only checks that aren't ok
         #[arg(long)]
         failing: bool,
+
+        #[command(flatten)]
+        out: Output,
+    },
+
+    /// The pin of the agent's identity key, for other agents' and clients' allowlists
+    Identity {
+        /// Read the pin from this key file instead of asking the local agent
+        #[arg(long)]
+        key: Option<PathBuf>,
 
         #[command(flatten)]
         out: Output,
@@ -331,6 +341,23 @@ async fn run(cli: Cli) -> anyhow::Result<ExitCode> {
                 println!("{}", output::json_pretty(&hosts)?);
             } else {
                 print!("{}", output::checks(&hosts));
+            }
+        }
+        Command::Identity { key: Some(path), out } => {
+            let pin = oversight_tls::Identity::load(&path)?.pin().to_string();
+            if out.json {
+                println!("{}", output::json_pretty(&serde_json::json!({ "identity": pin }))?);
+            } else {
+                println!("{pin}");
+            }
+        }
+        Command::Identity { key: None, out } => {
+            let health = out.client().health().await?;
+            let pin = health.identity.context("the agent is older than 0.8.0 and has no identity key")?;
+            if out.json {
+                println!("{}", output::json_pretty(&serde_json::json!({ "identity": pin }))?);
+            } else {
+                println!("{}", output::printable(&pin));
             }
         }
         Command::Config(ConfigCommand::Validate { file }) => {

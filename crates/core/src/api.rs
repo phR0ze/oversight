@@ -431,6 +431,10 @@ pub struct ApiError {
 pub struct Health {
     pub host: String,
     pub version: String,
+    /// Pin of the agent's identity key, which other agents and clients allowlist. Absent from
+    /// agents before 0.8.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub identity: Option<String>,
 }
 
 #[cfg(test)]

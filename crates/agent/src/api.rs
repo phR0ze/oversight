@@ -29,6 +29,8 @@ const REPLAY_CHUNK: usize = 500;
 #[derive(Clone)]
 pub struct ApiState {
     pub host: String,
+    /// Pin of the agent's identity key
+    pub identity: String,
     pub store: Store,
     pub checks: Checks,
     pub manifest: Vec<CheckSpec>,
@@ -49,7 +51,7 @@ pub fn router(state: ApiState) -> Router {
 }
 
 async fn health(State(s): State<ApiState>) -> Json<Health> {
-    Json(Health { host: s.host, version: env!("CARGO_PKG_VERSION").into() })
+    Json(Health { host: s.host, version: env!("CARGO_PKG_VERSION").into(), identity: Some(s.identity) })
 }
 
 async fn events(State(s): State<ApiState>, q: Result<Query<EventQuery>, QueryRejection>) -> Response {

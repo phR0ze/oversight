@@ -10,6 +10,7 @@ oversight-core.workspace = true
 oversight-integration.workspace = true
 oversight-registry.workspace = true
 oversight-store.workspace = true
+oversight-tls.workspace = true
 anyhow.workspace = true
 axum.workspace = true
 chrono.workspace = true

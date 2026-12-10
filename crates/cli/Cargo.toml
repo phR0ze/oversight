@@ -14,6 +14,7 @@ oversight-agent.workspace = true
 oversight-client.workspace = true
 oversight-core.workspace = true
 oversight-registry.workspace = true
+oversight-tls.workspace = true
 anyhow.workspace = true
 chrono.workspace = true
 clap.workspace = true

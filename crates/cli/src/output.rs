@@ -207,7 +207,11 @@ pub fn checks(hosts: &[HostChecks]) -> String {
 }
 
 pub fn status(s: &Status) -> String {
-    let mut out = format!("{}: oversight {}\n\n", printable(&s.health.host), printable(&s.health.version));
+    let mut out = format!("{}: oversight {}\n", printable(&s.health.host), printable(&s.health.version));
+    if let Some(identity) = &s.health.identity {
+        let _ = writeln!(out, "identity: {}", printable(identity));
+    }
+    out.push('\n');
 
     let all: Vec<_> = s.checks.iter().flat_map(|h| &h.checks).collect();
     let count = |st: CheckStatus| all.iter().filter(|c| c.status == st).count();
@@ -484,7 +488,7 @@ mod tests {
             series: vec![series],
             total: 1,
         };
-        let health = oversight_core::api::Health { host: evil.into(), version: evil.into() };
+        let health = oversight_core::api::Health { host: evil.into(), version: evil.into(), identity: None };
         let outputs = [
             events_table(std::slice::from_ref(&e)),
             event_line(&e),
