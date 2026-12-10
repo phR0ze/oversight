@@ -168,6 +168,12 @@ it records in a table. Reading those tables directly gives the same rows, in eve
 - no duplicates or gap detection, since each row is read once past a stored position;
 - one place for the logs Pangolin can't stream, should they be wanted later.
 
+**An organization's log retention also switches the log on.** At 0 days, the default for all but
+request logs, Pangolin writes no rows at all (read from `logAccessAudit.ts` at `1.28.3`), so an
+empty access log can mean nobody logged in or that logging is off. The `pangolinLogs` source reads
+each organization's `settingsLogRetentionDays{Request,Access,Action,Connection}` through the
+helper every 5 minutes and reports them as a check.
+
 Costs, accepted: it depends on Pangolin's internal schema (as did event streaming, whose payload
 is the raw row), it needs Pangolin's SQLite backend (a Postgres install would need the webhook),
 and the helper below reads more than names.
@@ -371,6 +377,9 @@ kept in memory, so after a restart every source starts at `unknown` again.
   from a `pangolinStatus` source, with the entity's name in `detail`: `ok` online or healthy, `warn`
   degraded, `crit` offline or unhealthy, `unknown` otherwise. Seeded from Pangolin at start; one
   deleted in Pangolin stays until the agent restarts.
+- `pangolin_logging.<org>` (kind `pangolin_logging`), from a `pangolinLogs` source: `warn` while
+  the organization keeps any of the four audit logs read for 0 days, naming them; `ok` otherwise.
+  Dropped when the organization is deleted.
 - `store.size` (kind `store`): `warn` for 24 hours after a `store.trimmed` event (see
   [Retention defaults](#retention-defaults)), `ok` otherwise.
 - `disk.data` (kind `disk`): free space where the database lives. `warn` under 10% (at most 10 GiB),

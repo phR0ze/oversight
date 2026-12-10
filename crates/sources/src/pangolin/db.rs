@@ -9,6 +9,7 @@
 //! - **online**: the clients connected right now
 //! - **rows**: the rows of one of a fixed set of log tables after a given row ID, and the newest ID
 //! - **latest status**: the latest status of each site, resource and health check that still exists
+//! - **log retention**: each organization's retention setting for the audit logs that are read
 //!
 //! Pangolin runs its database in WAL mode. While Pangolin has it open, SQLite can read it without
 //! being able to write anything, sharing Pangolin's existing `-shm` file.
@@ -136,6 +137,17 @@ impl Table {
     }
 
     /// The log type Pangolin's event streaming names this table's rows by
+    /// The organization setting that keeps this log, in days. Pangolin writes no rows while it's 0.
+    fn retention_column(self) -> Option<&'static str> {
+        match self {
+            Self::RequestLog => Some("settingsLogRetentionDaysRequest"),
+            Self::AccessLog => Some("settingsLogRetentionDaysAccess"),
+            Self::ActionLog => Some("settingsLogRetentionDaysAction"),
+            Self::ConnectionLog => Some("settingsLogRetentionDaysConnection"),
+            Self::StatusHistory => None,
+        }
+    }
+
     pub fn log_type(self) -> &'static str {
         match self {
             Self::RequestLog => "request",
@@ -173,6 +185,16 @@ pub struct Status {
     pub enabled: Option<bool>,
 }
 
+/// How long an organization keeps each audit log, from its settings: days, 0 for off (nothing is
+/// written), -1 for forever
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct LogRetention {
+    pub org_id: String,
+    pub name: Option<String>,
+    /// Only the logs whose setting this version of Pangolin has
+    pub days: BTreeMap<Table, i64>,
+}
+
 #[derive(Debug, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 enum Request {
@@ -185,6 +207,7 @@ enum Request {
         limit: u32,
     },
     LatestStatus,
+    LogRetention,
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -194,6 +217,7 @@ enum Answer {
     Online(Online),
     Rows(Rows),
     LatestStatus(Vec<Status>),
+    LogRetention(Vec<LogRetention>),
     /// The database file doesn't exist (yet)
     Missing,
     Failed(String),
@@ -257,6 +281,14 @@ impl PangolinDb {
     pub async fn latest_status(&self) -> Result<Vec<Status>, DbError> {
         match self.ask(Request::LatestStatus).await? {
             Answer::LatestStatus(status) => Ok(status),
+            other => Err(unexpected(other)),
+        }
+    }
+
+    /// Every organization's audit log retention
+    pub async fn log_retention(&self) -> Result<Vec<LogRetention>, DbError> {
+        match self.ask(Request::LogRetention).await? {
+            Answer::LogRetention(orgs) => Ok(orgs),
             other => Err(unexpected(other)),
         }
     }
@@ -333,6 +365,7 @@ fn answer(db: &Path, request: Request) -> Answer {
         Request::Online => online(&conn).map(Answer::Online),
         Request::Rows { table, after, limit } => rows(&conn, table, after, limit).map(Answer::Rows),
         Request::LatestStatus => latest_status(&conn).map(Answer::LatestStatus),
+        Request::LogRetention => log_retention(&conn).map(Answer::LogRetention),
     });
     result.unwrap_or_else(|e| Answer::Failed(e.to_string()))
 }
@@ -424,6 +457,31 @@ fn json_value(v: ValueRef) -> Value {
             text.into()
         }
     }
+}
+
+/// Only the ID, name and retention settings: `orgs` also holds keys
+fn log_retention(conn: &Connection) -> rusqlite::Result<Vec<LogRetention>> {
+    let existing: BTreeSet<String> = conn
+        .prepare("SELECT name FROM pragma_table_info('orgs')")?
+        .query_map([], |r| r.get(0))?
+        .collect::<Result<_, _>>()?;
+    // Column names come from the fixed list in `Table`, never from the request
+    let settings: Vec<(Table, &str)> = Table::LOGS
+        .into_iter()
+        .filter_map(|t| t.retention_column().filter(|c| existing.contains(*c)).map(|c| (t, c)))
+        .collect();
+    let columns: String = settings.iter().map(|(_, c)| format!(r#", "{c}""#)).collect();
+    let mut stmt = conn.prepare(&format!("SELECT orgId, name{columns} FROM orgs ORDER BY orgId"))?;
+    stmt.query_map([], |r| {
+        let mut days = BTreeMap::new();
+        for (i, (table, _)) in settings.iter().enumerate() {
+            if let Some(d) = r.get::<_, Option<i64>>(i + 2)? {
+                days.insert(*table, d);
+            }
+        }
+        Ok(LogRetention { org_id: r.get(0)?, name: r.get(1)?, days })
+    })?
+    .collect()
 }
 
 fn latest_status(conn: &Connection) -> rusqlite::Result<Vec<Status>> {
@@ -526,6 +584,12 @@ mod tests {
             let rows = source.rows(Table::StatusHistory, 0, 10).await.unwrap();
             assert_eq!((rows.rows.len(), rows.max_id), (2, Some(2)));
             assert_eq!(source.latest_status().await.unwrap().len(), 1);
+            let orgs = source.log_retention().await.unwrap();
+            assert_eq!(orgs.len(), 1);
+            assert_eq!(orgs[0].name.as_deref(), Some("Example"));
+            // The fixture's Pangolin has no connection log setting
+            let days = [(Table::RequestLog, 7), (Table::AccessLog, 7), (Table::ActionLog, 7)].into();
+            assert_eq!(orgs[0].days, days);
         }
 
         // Garbage doesn't stop the helper

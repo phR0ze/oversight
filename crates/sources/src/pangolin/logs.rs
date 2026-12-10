@@ -9,25 +9,32 @@
 //!   streaming destination: history isn't imported. A `pangolinWebhook` checkpoint under the same
 //!   source ID is taken over, so switching from the webhook resumes where its stream left off.
 //! - **A table whose IDs went backwards** (Pangolin's database replaced) restarts at its newest row.
+//! - **Log settings.** Pangolin writes no rows for a log whose retention an organization leaves at 0,
+//!   the default for all but request logs, so an empty table can mean the log is off. A
+//!   `pangolin_logging.<org>` check per organization warns about that.
 //! - Rows become events as in [`super::audit`].
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use anyhow::Context;
 use chrono::Utc;
+use oversight_core::api::{CheckSpec, CheckStatus};
 use oversight_core::config::PangolinLogsSource;
 use oversight_store::WriteBatch;
 use serde::{Deserialize, Serialize};
 
 use super::audit::{self, LogRow, Positions};
-use super::db::{DbError, PangolinDb, Table};
+use super::db::{DbError, LogRetention, PangolinDb, Table};
 use super::webhook;
-use crate::{BoxFuture, Source, SourceContext};
+use crate::{BoxFuture, LiveChecks, Source, SourceContext};
 
 /// Rows read from one table at a time. Pangolin's event streaming sends batches of 250.
 const BATCH: u32 = 250;
+
+/// How often the organizations' log settings are read. Pangolin itself caches them for 5 minutes.
+const SETTINGS_EVERY: Duration = Duration::from_secs(300);
 
 pub struct PangolinLogs {
     config: PangolinLogsSource,
@@ -85,14 +92,26 @@ impl Source for PangolinLogs {
                 }),
                 None => Progress::default(),
             };
-            let mut poller =
-                Poller { source: &self, ctx: &ctx, db: &db, missing_logged: false, failing: Default::default() };
+            let mut poller = Poller {
+                source: &self,
+                ctx: &ctx,
+                db: &db,
+                missing_logged: false,
+                failing: Default::default(),
+                orgs: BTreeSet::new(),
+                settings_failing: None,
+            };
+            let mut settings_read: Option<Instant> = None;
             let mut interval = tokio::time::interval(Duration::from_secs(self.config.interval_secs.into()));
             interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
             loop {
                 tokio::select! {
                     _ = ctx.shutdown.cancelled() => return Ok(()),
                     _ = interval.tick() => {}
+                }
+                if settings_read.is_none_or(|t| t.elapsed() >= SETTINGS_EVERY) {
+                    poller.settings().await;
+                    settings_read = Some(Instant::now());
                 }
                 for table in Table::LOGS {
                     if ctx.shutdown.is_cancelled() {
@@ -112,9 +131,42 @@ struct Poller<'a> {
     missing_logged: bool,
     /// Tables whose last read failed, so a lasting failure is logged once
     failing: BTreeMap<Table, String>,
+    /// Organizations with a logging check
+    orgs: BTreeSet<String>,
+    settings_failing: Option<String>,
 }
 
 impl Poller<'_> {
+    /// Update each organization's logging check, dropping those of organizations that are gone.
+    /// The checks stay as they are while the settings can't be read.
+    async fn settings(&mut self) {
+        let id = &self.source.config.id;
+        let orgs = match self.db.log_retention().await {
+            Ok(orgs) => {
+                if self.settings_failing.take().is_some() {
+                    tracing::info!(source = %id, "reading Pangolin's log settings works again");
+                }
+                orgs
+            }
+            Err(DbError::Missing) => return,
+            Err(DbError::Failed(e)) => {
+                if self.settings_failing.as_ref() != Some(&e) {
+                    tracing::warn!(source = %id, "reading Pangolin's log settings failed: {e}");
+                    self.settings_failing = Some(e);
+                }
+                return;
+            }
+        };
+        let seen: BTreeSet<String> = orgs.iter().map(|o| o.org_id.clone()).collect();
+        for gone in self.orgs.difference(&seen) {
+            self.ctx.checks.remove(&logging_check_id(gone));
+        }
+        for org in &orgs {
+            set_logging_check(&self.ctx.checks, org);
+        }
+        self.orgs = seen;
+    }
+
     /// Read and store everything new in `table`. Only a failed write is an error: the database
     /// being unreadable is logged and retried at the next poll.
     async fn table(&mut self, table: Table, progress: &mut Progress) -> anyhow::Result<()> {
@@ -217,6 +269,27 @@ impl Poller<'_> {
     }
 }
 
+fn logging_check_id(org_id: &str) -> String {
+    format!("pangolin_logging.{org_id}")
+}
+
+/// `warn` while the organization keeps any of the logs that are read for 0 days, i.e. not at all
+fn set_logging_check(checks: &LiveChecks, org: &LogRetention) {
+    let off: Vec<&str> = Table::LOGS.into_iter().filter(|t| org.days.get(t) == Some(&0)).map(Table::log_type).collect();
+    let label = org.name.as_deref().unwrap_or(&org.org_id);
+    let spec = CheckSpec {
+        id: logging_check_id(&org.org_id),
+        kind: "pangolin_logging".into(),
+        description: format!("Pangolin organization {label} keeps the audit logs that are read"),
+    };
+    let (status, detail) = if off.is_empty() {
+        (CheckStatus::Ok, "audit logs on".to_owned())
+    } else {
+        (CheckStatus::Warn, format!("{} log retention is 0, so nothing is logged", off.join(", ")))
+    };
+    checks.set(spec, status, Utc::now(), Some(format!("{label}: {detail}")));
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -234,6 +307,43 @@ mod tests {
             tokio::time::sleep(Duration::from_millis(50)).await;
         }
         panic!("condition not reached in time");
+    }
+
+    #[tokio::test]
+    async fn warns_about_logs_an_organization_turned_off() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("db.sqlite");
+        let pangolin = testdb::create(&path);
+        let store = Store::open(dir.path().join("events.db")).unwrap();
+        let ctx = SourceContext::new("vps-a", store, CancellationToken::new());
+        let source = PangolinLogs::new(config(&path));
+        let db = PangolinDb::File(path);
+        let mut poller = Poller {
+            source: &source,
+            ctx: &ctx,
+            db: &db,
+            missing_logged: false,
+            failing: Default::default(),
+            orgs: BTreeSet::new(),
+            settings_failing: None,
+        };
+        let check = |id: &str| ctx.checks.checks().into_iter().find(|c| c.id == id);
+
+        poller.settings().await;
+        assert_eq!(check("pangolin_logging.org-1").unwrap().status, CheckStatus::Ok);
+
+        pangolin.execute("UPDATE orgs SET settingsLogRetentionDaysAccess = 0", []).unwrap();
+        pangolin.execute("INSERT INTO orgs VALUES ('org-2', NULL, 0, -1, 0, NULL)", []).unwrap();
+        poller.settings().await;
+        let org1 = check("pangolin_logging.org-1").unwrap();
+        assert_eq!(org1.status, CheckStatus::Warn);
+        assert_eq!(org1.detail.as_deref(), Some("Example: access log retention is 0, so nothing is logged"));
+        let org2 = check("pangolin_logging.org-2").unwrap();
+        assert_eq!(org2.detail.as_deref(), Some("org-2: action, request log retention is 0, so nothing is logged"));
+
+        pangolin.execute("DELETE FROM orgs WHERE orgId = 'org-2'", []).unwrap();
+        poller.settings().await;
+        assert!(check("pangolin_logging.org-2").is_none(), "a deleted organization loses its check");
     }
 
     fn config(db: &std::path::Path) -> PangolinLogsSource {

@@ -21,8 +21,11 @@ CREATE TABLE IF NOT EXISTS connectionAuditLog (id INTEGER PRIMARY KEY AUTOINCREM
     siteResourceId INTEGER, orgId TEXT, siteId INTEGER, clientId INTEGER, clientEndpoint TEXT, userId TEXT,
     sourceAddr TEXT, destAddr TEXT, protocol TEXT, startedAt INTEGER, endedAt INTEGER, bytesTx INTEGER,
     bytesRx INTEGER);
+CREATE TABLE IF NOT EXISTS orgs (orgId TEXT PRIMARY KEY, name TEXT, settingsLogRetentionDaysRequest INTEGER,
+    settingsLogRetentionDaysAccess INTEGER, settingsLogRetentionDaysAction INTEGER, sshCaPrivateKey TEXT);
 CREATE TABLE IF NOT EXISTS statusHistory (id INTEGER PRIMARY KEY AUTOINCREMENT, entityType TEXT,
     entityId INTEGER, orgId TEXT, status TEXT, timestamp INTEGER);
+INSERT OR IGNORE INTO orgs VALUES ('org-1', 'Example', 7, 7, 7, 'not-a-key');
 INSERT OR IGNORE INTO resources VALUES (7, 'Cloud', 'cloud.example.com');
 INSERT OR IGNORE INTO siteResources VALUES (3, 'NAS share');
 INSERT OR IGNORE INTO "user" VALUES ('u1x9k2p8q7', 'alice', 'not-a-hash');
