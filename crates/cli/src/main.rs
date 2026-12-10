@@ -9,9 +9,9 @@ use anyhow::Context;
 use chrono::{DateTime, Utc};
 use clap::{Args, Parser, Subcommand};
 use oversight_client::{ClientError, DEFAULT_SOCKET, LocalClient};
-use oversight_core::AgentConfig;
 use oversight_core::api::{Bucket, CheckStatus, Dimension, EventFilter, EventQuery, StatsQuery, StreamQuery};
 use oversight_core::event::{Event, Outcome, Severity};
+use oversight_registry::Config;
 use tokio_util::sync::CancellationToken;
 
 mod output;
@@ -68,16 +68,17 @@ enum Command {
         out: Output,
     },
 
-    /// Answer the agent's lookups in Pangolin's database, so the agent needs no access to it
-    PangolinDb {
-        /// Pangolin's SQLite database, opened read-only
-        #[arg(long)]
-        db: PathBuf,
+    /// Run an integration's helper beside the agent, e.g. `pangolin-db`
+    // The helper answers `--help` itself; `oversight helper --help` lists the helpers
+    #[command(disable_help_flag = true, after_help = helpers_help())]
+    Helper {
+        /// The helper's name
+        #[arg(allow_hyphen_values = true)]
+        name: String,
 
-        /// Socket to create and listen on. Without it, standard input must be a listening socket,
-        /// as systemd passes with `StandardInput=socket`.
-        #[arg(long)]
-        socket: Option<PathBuf>,
+        /// The helper's own arguments (see `oversight helper <name> --help`)
+        #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
+        args: Vec<std::ffi::OsString>,
     },
 
     /// Work with the agent's config file
@@ -251,14 +252,20 @@ async fn run(cli: Cli) -> anyhow::Result<ExitCode> {
         Command::Agent { config } => {
             init_logging();
             let text = std::fs::read_to_string(&config).with_context(|| format!("reading {}", config.display()))?;
-            let config = AgentConfig::from_json(&text)?;
+            let config = Config::from_json(&text)?;
             let shutdown = CancellationToken::new();
             tokio::spawn(stop_on_signal(shutdown.clone()));
             oversight_agent::run(config, shutdown).await?;
         }
-        Command::PangolinDb { db, socket } => {
+        Command::Helper { name, .. } if name == "--help" || name == "-h" => {
+            println!("Usage: oversight helper <NAME> [ARGS]...\n\n{}", helpers_help());
+        }
+        Command::Helper { name, args } => {
             init_logging();
-            return pangolin_db(&db, socket.as_deref());
+            let names: Vec<_> = oversight_registry::helpers().map(|h| h.name).collect();
+            let helper = oversight_registry::helper(&name)
+                .with_context(|| format!("no helper {name:?}, expected one of: {}", names.join(", ")))?;
+            (helper.run)(args)?;
         }
         Command::Status { out } => {
             let status = out.client().status().await?;
@@ -328,7 +335,7 @@ async fn run(cli: Cli) -> anyhow::Result<ExitCode> {
         }
         Command::Config(ConfigCommand::Validate { file }) => {
             let text = std::fs::read_to_string(&file).with_context(|| format!("reading {}", file.display()))?;
-            return Ok(match AgentConfig::from_json(&text) {
+            return Ok(match Config::from_json(&text) {
                 Ok(_) => {
                     println!("{}: ok", file.display());
                     ExitCode::SUCCESS
@@ -340,28 +347,16 @@ async fn run(cli: Cli) -> anyhow::Result<ExitCode> {
             });
         }
         Command::Config(ConfigCommand::Schema) => {
-            println!("{}", serde_json::to_string_pretty(&oversight_core::config::json_schema())?);
+            println!("{}", serde_json::to_string_pretty(&oversight_registry::json_schema())?);
         }
     }
     Ok(ExitCode::SUCCESS)
 }
 
-fn pangolin_db(db_path: &std::path::Path, socket: Option<&std::path::Path>) -> anyhow::Result<ExitCode> {
-    use std::os::fd::AsFd;
-    use std::os::unix::fs::PermissionsExt;
-    use std::os::unix::net::UnixListener;
-
-    let listener = match socket {
-        Some(path) => {
-            let listener = UnixListener::bind(path).with_context(|| format!("binding {}", path.display()))?;
-            std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600))?;
-            listener
-        }
-        None => UnixListener::from(std::io::stdin().as_fd().try_clone_to_owned()?),
-    };
-    use oversight_sources::pangolin::db;
-    db::serve(listener, db_path, db::MIN_UPTIME).context("serving Pangolin database lookups")?;
-    Ok(ExitCode::SUCCESS)
+/// The helpers this build has, for `oversight helper --help`
+fn helpers_help() -> String {
+    let lines: Vec<_> = oversight_registry::helpers().map(|h| format!("  {:<14} {}", h.name, h.about)).collect();
+    format!("Helpers:\n{}", lines.join("\n"))
 }
 
 /// `events -f`: the latest few events, oldest first, then new ones as they're committed. Reconnects

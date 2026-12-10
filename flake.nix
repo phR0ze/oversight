@@ -19,7 +19,7 @@
     # Only what the Rust build needs, so docs or Nix edits don't rebuild the package
     src = lib.fileset.toSource {
       root = ./.;
-      fileset = lib.fileset.unions [ ./Cargo.toml ./Cargo.lock ./crates ];
+      fileset = lib.fileset.unions [ ./Cargo.toml ./Cargo.lock ./crates ./integrations ];
     };
   in
   {

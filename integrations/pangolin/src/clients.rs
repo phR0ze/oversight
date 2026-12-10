@@ -10,15 +10,15 @@ use std::collections::BTreeMap;
 use std::sync::Arc;
 use std::time::Duration;
 
+use crate::config::PangolinClientsSource;
 use anyhow::Context;
-use oversight_core::config::PangolinClientsSource;
 use oversight_core::event::{Category, Entity, Event, Outcome, Severity};
 use oversight_store::WriteBatch;
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 
 use super::db::{DbError, PangolinDb};
-use crate::{BoxFuture, Source, SourceContext};
+use oversight_integration::{BoxFuture, Source, SourceContext};
 
 pub struct PangolinClients {
     config: PangolinClientsSource,
@@ -126,7 +126,7 @@ pub fn diff(host: &str, source: &str, prev: &Online, now: &Online) -> Vec<Event>
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::pangolin::testdb;
+    use crate::testdb;
     use oversight_core::api::EventQuery;
     use oversight_store::Store;
     use tokio_util::sync::CancellationToken;

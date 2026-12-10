@@ -2,7 +2,7 @@
 //!
 //! That database also holds password hashes and sessions, and whoever can write to it decides who
 //! may log in. So the agent, which listens on the network, is normally kept away from it: a
-//! separate `oversight pangolin-db` process without network access reads it and answers just the
+//! separate `oversight helper pangolin-db` process without network access reads it and answers just the
 //! questions the sources ask, over a Unix socket. Each is one line of JSON each way:
 //!
 //! - **names**: the names of given resources, sites, health checks, clients and users
@@ -240,7 +240,7 @@ fn failed(e: impl std::fmt::Display) -> DbError {
 pub enum PangolinDb {
     /// Opened by the agent itself
     File(PathBuf),
-    /// Through an `oversight pangolin-db` helper
+    /// Through an `oversight helper pangolin-db` helper
     Helper(PathBuf),
 }
 
@@ -540,7 +540,7 @@ fn online(conn: &Connection) -> rusqlite::Result<Online> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::pangolin::testdb;
+    use crate::testdb;
 
     fn ids() -> Ids {
         Ids {

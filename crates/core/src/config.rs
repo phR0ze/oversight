@@ -3,10 +3,12 @@
 //! Keys are camelCase to match Nix option names. Unknown keys are rejected so that a mismatch
 //! between the module and the agent fails `oversight config validate` at build time instead of
 //! being silently ignored at runtime. Fields are added here as the milestones need them.
+//!
+//! Only what every agent has is checked here. Each source entry is parsed and checked by the
+//! integration that provides its `type`, through `oversight-registry`.
 
 use std::collections::HashSet;
 use std::fmt;
-use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 
 use schemars::JsonSchema;
@@ -43,7 +45,7 @@ pub struct AgentConfig {
 
     /// Event sources to run
     #[serde(default)]
-    pub sources: Vec<SourceConfig>,
+    pub sources: Vec<SourceEntry>,
 }
 
 fn default_data_dir() -> PathBuf {
@@ -113,145 +115,46 @@ impl Retention {
     }
 }
 
-/// One event source, selected by its `type`
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
-#[serde(tag = "type", rename_all = "camelCase")]
-pub enum SourceConfig {
-    /// Pangolin's audit logs, polled from Pangolin's database
-    PangolinLogs(PangolinLogsSource),
-    /// Pangolin's site, resource and health check status changes, polled from Pangolin's database
-    PangolinStatus(PangolinStatusSource),
-    /// Pangolin client connections, polled from Pangolin's database
-    PangolinClients(PangolinClientsSource),
-    /// Pangolin event streaming, received as an HTTP webhook. Superseded by `pangolinLogs`, kept
-    /// until that is verified on a real Pangolin.
-    PangolinWebhook(PangolinWebhookSource),
+/// One event source as written: `type` picks the integration that reads it, `id` names it, and the
+/// rest is that integration's to parse and check (see `oversight-registry`)
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct SourceEntry {
+    #[serde(rename = "type")]
+    pub type_name: String,
+
+    /// Unique source ID, used for checkpoints and in events' `source`
+    pub id: String,
+
+    #[serde(flatten)]
+    pub settings: serde_json::Map<String, serde_json::Value>,
 }
 
-impl SourceConfig {
+impl SourceEntry {
     pub fn id(&self) -> &str {
-        match self {
-            Self::PangolinLogs(s) => &s.id,
-            Self::PangolinStatus(s) => &s.id,
-            Self::PangolinClients(s) => &s.id,
-            Self::PangolinWebhook(s) => &s.id,
-        }
+        &self.id
+    }
+
+    /// The entry without its `type`, as an integration's typed settings deserialize from
+    pub fn without_type(&self) -> serde_json::Value {
+        let mut map = self.settings.clone();
+        map.insert("id".into(), self.id.clone().into());
+        serde_json::Value::Object(map)
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
-pub struct PangolinLogsSource {
-    /// Unique source ID, used for checkpoints and in events' `source`. Taking over a
-    /// `pangolinWebhook` source's ID resumes where its event stream left off.
-    pub id: String,
+/// Any object with a `type` and an `id`; the registry replaces it with each type's own schema
+impl JsonSchema for SourceEntry {
+    fn schema_name() -> std::borrow::Cow<'static, str> {
+        "SourceEntry".into()
+    }
 
-    /// Pangolin's SQLite database, opened read-only. Prefer `dbSocket`, which keeps the rest of
-    /// that database out of the agent's reach.
-    #[serde(default)]
-    pub db_path: Option<PathBuf>,
-
-    /// Socket of an `oversight pangolin-db` helper to query instead of `dbPath`
-    #[serde(default)]
-    pub db_socket: Option<PathBuf>,
-
-    /// Seconds between polls
-    #[serde(default = "default_fast_poll_secs")]
-    pub interval_secs: u32,
-
-    /// Most denied requests stored as events per hour. Anyone on the internet can cause them, so
-    /// the rest are only counted, with a `request.flood` event marking the hour.
-    #[serde(default = "default_max_denied")]
-    pub max_denied_per_hour: u32,
-}
-
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
-pub struct PangolinStatusSource {
-    /// Unique source ID, used for checkpoints and in events' `source`
-    pub id: String,
-
-    /// Pangolin's SQLite database, opened read-only. Prefer `dbSocket`, which keeps the rest of
-    /// that database out of the agent's reach.
-    #[serde(default)]
-    pub db_path: Option<PathBuf>,
-
-    /// Socket of an `oversight pangolin-db` helper to query instead of `dbPath`
-    #[serde(default)]
-    pub db_socket: Option<PathBuf>,
-
-    /// Seconds between polls
-    #[serde(default = "default_fast_poll_secs")]
-    pub interval_secs: u32,
-}
-
-fn default_fast_poll_secs() -> u32 {
-    10
-}
-
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
-pub struct PangolinWebhookSource {
-    /// Unique source ID, used for checkpoints and in events' `source`
-    pub id: String,
-
-    /// Address the webhook listens on, reachable only from the Pangolin container
-    pub listen: SocketAddr,
-
-    /// File holding the bearer token Pangolin sends
-    pub token_file: PathBuf,
-
-    /// Pangolin's SQLite database, opened read-only to look up names for IDs. Prefer `dbSocket`,
-    /// which keeps the rest of that database out of the agent's reach.
-    #[serde(default)]
-    pub db_path: Option<PathBuf>,
-
-    /// Socket of an `oversight pangolin-db` helper to look up names through, instead of `dbPath`
-    #[serde(default)]
-    pub db_socket: Option<PathBuf>,
-
-    /// Raise a `stream.gap` event when Pangolin's row IDs skip ahead, i.e. when Pangolin dropped
-    /// events it couldn't deliver for 24 hours. Row IDs are shared by all of a Pangolin instance's
-    /// organizations, so turn this off if it hosts more than one.
-    #[serde(default = "default_true")]
-    pub detect_gaps: bool,
-
-    /// Most denied requests stored as events per hour. Anyone on the internet can cause them, so
-    /// the rest are only counted, with a `request.flood` event marking the hour.
-    #[serde(default = "default_max_denied")]
-    pub max_denied_per_hour: u32,
-}
-
-fn default_max_denied() -> u32 {
-    1000
-}
-
-fn default_true() -> bool {
-    true
-}
-
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
-pub struct PangolinClientsSource {
-    /// Unique source ID, used for checkpoints and in events' `source`
-    pub id: String,
-
-    /// Pangolin's SQLite database, opened read-only. Prefer `dbSocket`, which keeps the rest of
-    /// that database out of the agent's reach.
-    #[serde(default)]
-    pub db_path: Option<PathBuf>,
-
-    /// Socket of an `oversight pangolin-db` helper to query instead of `dbPath`
-    #[serde(default)]
-    pub db_socket: Option<PathBuf>,
-
-    /// Seconds between polls
-    #[serde(default = "default_poll_secs")]
-    pub interval_secs: u32,
-}
-
-fn default_poll_secs() -> u32 {
-    30
+    fn json_schema(_: &mut schemars::SchemaGenerator) -> schemars::Schema {
+        schemars::json_schema!({
+            "type": "object",
+            "required": ["type", "id"],
+            "properties": { "type": { "type": "string" }, "id": { "type": "string" } }
+        })
+    }
 }
 
 /// Why a config was rejected
@@ -287,6 +190,13 @@ impl AgentConfig {
 
     /// Check the values that the types alone can't, reporting every problem at once
     pub fn validate(&self) -> Result<(), ConfigError> {
+        let problems = self.problems();
+        if problems.is_empty() { Ok(()) } else { Err(ConfigError::Invalid(problems)) }
+    }
+
+    /// Everything wrong with the agent-wide settings and the sources' IDs. Each source's own
+    /// settings are its integration's to check.
+    pub fn problems(&self) -> Vec<String> {
         let mut problems = Vec::new();
 
         if self.version != CONFIG_VERSION {
@@ -313,7 +223,6 @@ impl AgentConfig {
         }
 
         let mut ids = HashSet::new();
-        let mut listens = HashSet::new();
         for source in &self.sources {
             let id = source.id();
             if id.is_empty() {
@@ -326,36 +235,9 @@ impl AgentConfig {
             } else if !ids.insert(id) {
                 problems.push(format!("source id {id:?} is used more than once"));
             }
-            match source {
-                SourceConfig::PangolinLogs(s) => {
-                    check_db(&mut problems, id, &s.db_path, &s.db_socket, true);
-                    check_interval(&mut problems, id, s.interval_secs);
-                    if s.max_denied_per_hour == 0 {
-                        problems.push(format!("sources.{id}.maxDeniedPerHour must be greater than 0"));
-                    }
-                }
-                SourceConfig::PangolinStatus(s) => {
-                    check_db(&mut problems, id, &s.db_path, &s.db_socket, true);
-                    check_interval(&mut problems, id, s.interval_secs);
-                }
-                SourceConfig::PangolinWebhook(s) => {
-                    require_absolute(&mut problems, &format!("sources.{id}.tokenFile"), &s.token_file);
-                    check_db(&mut problems, id, &s.db_path, &s.db_socket, false);
-                    if s.max_denied_per_hour == 0 {
-                        problems.push(format!("sources.{id}.maxDeniedPerHour must be greater than 0"));
-                    }
-                    if !listens.insert(s.listen) {
-                        problems.push(format!("sources.{id}.listen {} is used by another source", s.listen));
-                    }
-                }
-                SourceConfig::PangolinClients(s) => {
-                    check_db(&mut problems, id, &s.db_path, &s.db_socket, true);
-                    check_interval(&mut problems, id, s.interval_secs);
-                }
-            }
         }
 
-        if problems.is_empty() { Ok(()) } else { Err(ConfigError::Invalid(problems)) }
+        problems
     }
 }
 
@@ -371,35 +253,11 @@ fn valid_source_id(id: &str) -> bool {
     id.len() <= 64 && id.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'.' | b'_'))
 }
 
-fn check_interval(problems: &mut Vec<String>, id: &str, secs: u32) {
-    if secs == 0 {
-        problems.push(format!("sources.{id}.intervalSecs must be greater than 0"));
-    }
-}
-
-/// A source reaches Pangolin's database by path or through a helper, not both
-fn check_db(problems: &mut Vec<String>, id: &str, path: &Option<PathBuf>, socket: &Option<PathBuf>, required: bool) {
-    for (name, value) in [("dbPath", path), ("dbSocket", socket)] {
-        if let Some(value) = value {
-            require_absolute(problems, &format!("sources.{id}.{name}"), value);
-        }
-    }
-    match (path, socket) {
-        (Some(_), Some(_)) => problems.push(format!("sources.{id} has both dbPath and dbSocket")),
-        (None, None) if required => problems.push(format!("sources.{id} needs dbPath or dbSocket")),
-        _ => {}
-    }
-}
-
-fn require_absolute(problems: &mut Vec<String>, name: &str, path: &Path) {
+/// Report a path that must be absolute but isn't
+pub fn require_absolute(problems: &mut Vec<String>, name: &str, path: &Path) {
     if !path.is_absolute() {
         problems.push(format!("{name} {} must be an absolute path", path.display()));
     }
-}
-
-/// JSON schema of [`AgentConfig`], for documentation and editor completion
-pub fn json_schema() -> serde_json::Value {
-    serde_json::to_value(schemars::schema_for!(AgentConfig)).expect("schema serializes")
 }
 
 #[cfg(test)]
@@ -428,58 +286,12 @@ mod tests {
     }
 
     #[test]
-    fn sources_parse_by_type() {
-        let c = parse(json!({
-            "version": 1, "host": "vps-a", "role": "hub",
-            "sources": [
-                { "type": "pangolinWebhook", "id": "pangolin", "listen": "192.168.10.1:9872",
-                  "tokenFile": "/run/secrets/token", "dbPath": "/var/lib/pangolin/db.sqlite" },
-                { "type": "pangolinClients", "id": "pangolin-clients", "dbPath": "/var/lib/pangolin/db.sqlite" }
-            ]
-        }))
+    fn sources_keep_their_settings_for_the_integration() {
+        let c = parse(json!({ "version": 1, "host": "vps-a", "role": "hub",
+            "sources": [{ "type": "example", "id": "a", "intervalSecs": 5 }] }))
         .unwrap();
-        assert_eq!(c.sources.len(), 2);
-        match &c.sources[1] {
-            SourceConfig::PangolinClients(s) => assert_eq!(s.interval_secs, 30),
-            other => panic!("unexpected {other:?}"),
-        }
-    }
-
-    #[test]
-    fn polling_sources_parse_with_defaults() {
-        let c = parse(json!({
-            "version": 1, "host": "vps-a", "role": "hub",
-            "sources": [
-                { "type": "pangolinLogs", "id": "pangolin", "dbSocket": "/run/db/socket" },
-                { "type": "pangolinStatus", "id": "pangolin-status", "dbPath": "/var/lib/pangolin/db.sqlite",
-                  "intervalSecs": 5 }
-            ]
-        }))
-        .unwrap();
-        match &c.sources[0] {
-            SourceConfig::PangolinLogs(s) => assert_eq!((s.interval_secs, s.max_denied_per_hour), (10, 1000)),
-            other => panic!("unexpected {other:?}"),
-        }
-        match &c.sources[1] {
-            SourceConfig::PangolinStatus(s) => assert_eq!(s.interval_secs, 5),
-            other => panic!("unexpected {other:?}"),
-        }
-        let p = problems(json!({
-            "version": 1, "host": "vps-a", "role": "hub",
-            "sources": [
-                { "type": "pangolinLogs", "id": "logs", "intervalSecs": 0, "maxDeniedPerHour": 0 },
-                { "type": "pangolinStatus", "id": "status", "dbPath": "/db", "dbSocket": "/s" }
-            ]
-        }));
-        assert_eq!(
-            p,
-            vec![
-                "sources.logs needs dbPath or dbSocket".to_owned(),
-                "sources.logs.intervalSecs must be greater than 0".into(),
-                "sources.logs.maxDeniedPerHour must be greater than 0".into(),
-                "sources.status has both dbPath and dbSocket".into(),
-            ]
-        );
+        assert_eq!(c.sources[0].type_name, "example");
+        assert_eq!(c.sources[0].without_type(), json!({ "id": "a", "intervalSecs": 5 }));
     }
 
     #[test]
@@ -489,15 +301,7 @@ mod tests {
             Err(ConfigError::Parse(_))
         ));
         assert!(matches!(
-            parse(json!({ "version": 1, "host": "vps-a", "role": "hub", "sources": [
-                { "type": "pangolinClients", "id": "c", "dbPath": "/db", "typo": 1 }
-            ]})),
-            Err(ConfigError::Parse(_))
-        ));
-        assert!(matches!(
-            parse(json!({ "version": 1, "host": "vps-a", "role": "hub", "sources": [
-                { "type": "noSuchSource", "id": "c" }
-            ]})),
+            parse(json!({ "version": 1, "host": "vps-a", "role": "hub", "sources": [{ "id": "no-type" }] })),
             Err(ConfigError::Parse(_))
         ));
     }
@@ -508,8 +312,10 @@ mod tests {
             "version": 2, "host": "VPS_A", "role": "edge", "dataDir": "relative",
             "retention": { "rawDays": 0 },
             "sources": [
-                { "type": "pangolinClients", "id": "dup", "dbPath": "/db", "intervalSecs": 0 },
-                { "type": "pangolinClients", "id": "dup", "dbPath": "db" }
+                { "type": "example", "id": "dup" },
+                { "type": "example", "id": "dup" },
+                { "type": "example", "id": "../bad" },
+                { "type": "example", "id": "oversight" }
             ]
         }));
         let all = p.join("\n");
@@ -518,59 +324,11 @@ mod tests {
             "host",
             "dataDir",
             "retention.rawDays",
-            "intervalSecs",
-            "used more than once",
-            "sources.dup.dbPath db",
+            "source id \"dup\" is used more than once",
+            "source id \"../bad\" must be at most 64",
+            "source id \"oversight\" is reserved",
         ] {
             assert!(all.contains(expected), "missing {expected:?} in:\n{all}");
         }
-    }
-
-    #[test]
-    fn database_access_is_by_path_or_helper() {
-        let p = problems(json!({
-            "version": 1, "host": "vps-a", "role": "hub",
-            "sources": [
-                { "type": "pangolinClients", "id": "none" },
-                { "type": "pangolinClients", "id": "both", "dbPath": "/db", "dbSocket": "/s" },
-                { "type": "pangolinClients", "id": "rel", "dbSocket": "s" },
-                { "type": "pangolinClients", "id": "ok", "dbSocket": "/s" },
-                { "type": "pangolinClients", "id": "../bad", "dbSocket": "/s" },
-                { "type": "pangolinClients", "id": "oversight", "dbSocket": "/s" },
-                { "type": "pangolinWebhook", "id": "w", "listen": "192.168.10.1:9872", "tokenFile": "/t",
-                  "maxDeniedPerHour": 0 }
-            ]
-        }));
-        assert_eq!(
-            p,
-            vec![
-                "sources.none needs dbPath or dbSocket".to_owned(),
-                "sources.both has both dbPath and dbSocket".into(),
-                "sources.rel.dbSocket s must be an absolute path".into(),
-                "source id \"../bad\" must be at most 64 letters, digits, dashes, dots or underscores".into(),
-                "source id \"oversight\" is reserved for the agent's own events".into(),
-                "sources.w.maxDeniedPerHour must be greater than 0".into(),
-            ]
-        );
-    }
-
-    #[test]
-    fn duplicate_webhook_listen_is_rejected() {
-        let p = problems(json!({
-            "version": 1, "host": "vps-a", "role": "hub",
-            "sources": [
-                { "type": "pangolinWebhook", "id": "a", "listen": "192.168.10.1:9872", "tokenFile": "/t" },
-                { "type": "pangolinWebhook", "id": "b", "listen": "192.168.10.1:9872", "tokenFile": "/t" }
-            ]
-        }));
-        assert!(p.iter().any(|p| p.contains("used by another source")), "{p:?}");
-    }
-
-    #[test]
-    fn schema_describes_sources() {
-        let schema = json_schema().to_string();
-        assert!(schema.contains("pangolinWebhook"));
-        assert!(schema.contains("pangolinLogs") && schema.contains("pangolinStatus"));
-        assert!(schema.contains("tokenFile"));
     }
 }

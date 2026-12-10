@@ -5,22 +5,22 @@ use std::path::Path;
 use std::time::Duration;
 
 use oversight_client::{ClientError, LocalClient};
-use oversight_core::AgentConfig;
 use oversight_core::api::{
     Bucket, CheckStatus, Dimension, EventFilter, EventQuery, StatsQuery, StreamQuery, StreamedEvent,
 };
 use oversight_core::event::Outcome;
 use oversight_core::event::Severity;
+use oversight_registry::Config;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio_util::sync::CancellationToken;
 
-const SAMPLE: &str = include_str!("../../sources/tests/fixtures/pangolin-batch.json");
+const SAMPLE: &str = include_str!("../../../integrations/pangolin/tests/fixtures/pangolin-batch.json");
 
 fn free_port() -> u16 {
     std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port()
 }
 
-fn config(dir: &Path, port: u16) -> AgentConfig {
+fn config(dir: &Path, port: u16) -> Config {
     std::fs::write(dir.join("token"), "s3cret").unwrap();
     let json = serde_json::json!({
         "version": 1,
@@ -35,7 +35,7 @@ fn config(dir: &Path, port: u16) -> AgentConfig {
             "tokenFile": dir.join("token"),
         }]
     });
-    AgentConfig::from_json(&json.to_string()).unwrap()
+    Config::from_json(&json.to_string()).unwrap()
 }
 
 /// POST a body with a minimal HTTP/1.1 request, returning the status code. Retries the connection
@@ -91,7 +91,7 @@ impl Agent {
         let dir = tempfile::tempdir().unwrap();
         let port = free_port();
         let config = config(dir.path(), port);
-        let client = LocalClient::new(&config.socket);
+        let client = LocalClient::new(&config.agent.socket);
         let shutdown = CancellationToken::new();
         let task = tokio::spawn(oversight_agent::run(config, shutdown.clone()));
         wait_for_socket(&client).await;
@@ -173,7 +173,7 @@ async fn stats_checks_and_manifest() {
 
     let manifest = c.manifest().await.unwrap();
     let ids: Vec<_> = manifest[0].checks.iter().map(|c| c.id.as_str()).collect();
-    assert_eq!(ids, ["source.pangolin", "stream.pangolin", "store.size", "disk.data"]);
+    assert_eq!(ids, ["source.pangolin", "store.size", "disk.data", "stream.pangolin"]);
 
     // The source turns ok once it has been running for a moment
     let mut status = CheckStatus::Unknown;
@@ -228,8 +228,8 @@ async fn sources_add_their_own_checks() {
         "dataDir": dir.path().join("data"), "socket": dir.path().join("run/oversight.sock"),
         "sources": [{ "type": "pangolinStatus", "id": "status", "dbPath": db, "intervalSecs": 1 }]
     });
-    let config = AgentConfig::from_json(&json.to_string()).unwrap();
-    let client = LocalClient::new(&config.socket);
+    let config = Config::from_json(&json.to_string()).unwrap();
+    let client = LocalClient::new(&config.agent.socket);
     let shutdown = CancellationToken::new();
     let task = tokio::spawn(oversight_agent::run(config, shutdown.clone()));
     wait_for_socket(&client).await;
@@ -258,7 +258,7 @@ async fn a_failing_source_is_a_crit_check() {
     // Take the webhook's port first, so the source can't bind it
     let taken = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
     let config = config(dir.path(), taken.local_addr().unwrap().port());
-    let client = LocalClient::new(&config.socket);
+    let client = LocalClient::new(&config.agent.socket);
     let shutdown = CancellationToken::new();
     let agent = tokio::spawn(oversight_agent::run(config, shutdown.clone()));
     wait_for_socket(&client).await;
@@ -283,10 +283,10 @@ async fn a_failing_source_is_a_crit_check() {
 async fn webhook_to_cli_round_trip() {
     let dir = tempfile::tempdir().unwrap();
     let port = free_port();
-    let config = config(dir.path(), port);
-    let client = LocalClient::new(&config.socket);
+    let socket = config(dir.path(), port).agent.socket;
+    let client = LocalClient::new(&socket);
     let shutdown = CancellationToken::new();
-    let agent = tokio::spawn(oversight_agent::run(config.clone(), shutdown.clone()));
+    let agent = tokio::spawn(oversight_agent::run(config(dir.path(), port), shutdown.clone()));
     wait_for_socket(&client).await;
 
     assert_eq!(client.health().await.unwrap().host, "vps-a");
@@ -309,7 +309,7 @@ async fn webhook_to_cli_round_trip() {
 
     shutdown.cancel();
     agent.await.unwrap().unwrap();
-    assert!(!config.socket.exists(), "socket removed on shutdown");
+    assert!(!socket.exists(), "socket removed on shutdown");
     assert!(matches!(client.health().await, Err(ClientError::Connect { .. })));
 }
 
@@ -317,18 +317,17 @@ async fn webhook_to_cli_round_trip() {
 async fn events_survive_a_restart() {
     let dir = tempfile::tempdir().unwrap();
     let port = free_port();
-    let config = config(dir.path(), port);
-    let client = LocalClient::new(&config.socket);
+    let client = LocalClient::new(&config(dir.path(), port).agent.socket);
 
     let shutdown = CancellationToken::new();
-    let agent = tokio::spawn(oversight_agent::run(config.clone(), shutdown.clone()));
+    let agent = tokio::spawn(oversight_agent::run(config(dir.path(), port), shutdown.clone()));
     wait_for_socket(&client).await;
     assert_eq!(post(port, "s3cret", SAMPLE).await, 200);
     shutdown.cancel();
     agent.await.unwrap().unwrap();
 
     let shutdown = CancellationToken::new();
-    let agent = tokio::spawn(oversight_agent::run(config.clone(), shutdown.clone()));
+    let agent = tokio::spawn(oversight_agent::run(config(dir.path(), port), shutdown.clone()));
     wait_for_socket(&client).await;
     assert_eq!(client.events(&EventQuery::default()).await.unwrap().events.len(), 5);
     // The same batch again after the restart is still recognised as already stored
@@ -341,14 +340,15 @@ async fn events_survive_a_restart() {
 #[tokio::test]
 async fn refuses_a_socket_in_use() {
     let dir = tempfile::tempdir().unwrap();
-    let config = config(dir.path(), free_port());
-    let client = LocalClient::new(&config.socket);
+    let port = free_port();
+    let client = LocalClient::new(&config(dir.path(), port).agent.socket);
     let shutdown = CancellationToken::new();
-    let agent = tokio::spawn(oversight_agent::run(config.clone(), shutdown.clone()));
+    let agent = tokio::spawn(oversight_agent::run(config(dir.path(), port), shutdown.clone()));
     wait_for_socket(&client).await;
 
-    let mut second = config.clone();
+    let mut second = config(dir.path(), port);
     second.sources.clear();
+    second.agent.sources.clear();
     let err = oversight_agent::run(second, CancellationToken::new()).await.unwrap_err();
     assert!(err.to_string().contains("already serving"), "{err:#}");
 
@@ -361,7 +361,7 @@ async fn bad_source_fails_startup() {
     let dir = tempfile::tempdir().unwrap();
     let mut config = config(dir.path(), free_port());
     std::fs::remove_file(dir.path().join("token")).unwrap();
-    config.socket = dir.path().join("other.sock");
+    config.agent.socket = dir.path().join("other.sock");
     let err = oversight_agent::run(config, CancellationToken::new()).await.unwrap_err();
     assert!(format!("{err:#}").contains("token file"), "{err:#}");
 }

@@ -7,7 +7,8 @@ license.workspace = true
 
 [dependencies]
 oversight-core.workspace = true
-oversight-sources.workspace = true
+oversight-integration.workspace = true
+oversight-registry.workspace = true
 oversight-store.workspace = true
 anyhow.workspace = true
 axum.workspace = true

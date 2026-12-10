@@ -6,7 +6,7 @@
 //!   events.
 //! - **Denied requests are capped** per hour, since anyone on the internet can cause them. Past the
 //!   cap they're only counted, and a `request.flood` event marks the hour.
-//! - **Redacted before storing.** Credentials are removed from every row (see [`crate::redact`]),
+//! - **Redacted before storing.** Credentials are removed from every row (see [`oversight_integration::redact`]),
 //!   and the stored payload holds only the rows that became events.
 //! - **Fingerprints** are (host, source, org, log type, row ID), the same for both inputs, so a row
 //!   seen by both is stored once.
@@ -21,7 +21,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
 
 use super::db::{Ids, Names, PangolinDb};
-use crate::redact;
+use oversight_integration::redact;
 
 /// Hours whose denied requests are remembered as counted, newest first. Longer than the 24 hours
 /// Pangolin keeps resending for.
@@ -452,11 +452,11 @@ pub async fn prepare(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::pangolin::testdb;
+    use crate::testdb;
 
     /// A synthetic batch shaped like Pangolin's default JSON array payload. Not a recording: the
     /// row columns follow Pangolin's audit-log tables, values are placeholders.
-    const SAMPLE: &str = include_str!("../../tests/fixtures/pangolin-batch.json");
+    const SAMPLE: &str = include_str!("../tests/fixtures/pangolin-batch.json");
 
     fn items() -> Vec<LogRow> {
         serde_json::from_str(SAMPLE).unwrap()

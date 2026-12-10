@@ -1,0 +1,17 @@
+[package]
+name = "oversight-registry"
+description = "The integrations built into oversight, and the config they read together"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[features]
+default = ["pangolin"]
+pangolin = ["dep:oversight-pangolin"]
+
+[dependencies]
+oversight-core.workspace = true
+oversight-integration.workspace = true
+oversight-pangolin = { workspace = true, optional = true }
+schemars.workspace = true
+serde_json.workspace = true

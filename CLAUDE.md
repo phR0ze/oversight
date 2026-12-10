@@ -16,3 +16,6 @@ Scrub recorded test fixtures: IPs to `192.0.2.0/24`, `198.51.100.0/24`, `203.0.1
 
 ## Conventions
 * Commands the agent runs come only from config as absolute paths, never shell strings.
+* Each watched application is an integration in `integrations/<name>/` (code, config, helpers,
+  Nix module, fixtures, README) and is named outside it only in `crates/registry`. No other crate
+  may contain application-specific code.
