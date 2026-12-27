@@ -1,5 +1,5 @@
-//! Pangolin's audit-log rows turned into events, shared by the database poll ([`super::logs`]) and
-//! the event streaming webhook ([`super::webhook`]):
+//! Pangolin's audit-log rows turned into events for the database poll ([`super::logs`]). Rows have
+//! the shape Pangolin's event streaming sends, which the removed webhook source received:
 //!
 //! - **Allowed HTTP requests are counted, not stored.** They're high volume and not security
 //!   events, so they only go into the rollups (as `network` / `request.allowed`); denied ones are
@@ -8,8 +8,8 @@
 //!   cap they're only counted, and a `request.flood` event marks the hour.
 //! - **Redacted before storing.** Credentials are removed from every row (see [`oversight_integration::redact`]),
 //!   and the stored payload holds only the rows that became events.
-//! - **Fingerprints** are (host, source, org, log type, row ID), the same for both inputs, so a row
-//!   seen by both is stored once.
+//! - **Fingerprints** are (host, source, org, log type, row ID), the same the webhook used, so rows
+//!   it stored aren't stored again.
 
 use std::collections::BTreeMap;
 use std::net::{IpAddr, SocketAddr};
@@ -23,8 +23,7 @@ use serde_json::{Map, Value, json};
 use super::db::{Ids, Names, PangolinDb};
 use oversight_integration::redact;
 
-/// Hours whose denied requests are remembered as counted, newest first. Longer than the 24 hours
-/// Pangolin keeps resending for.
+/// Hours whose denied requests are remembered as counted, newest first
 const DENIED_HOURS: usize = 48;
 
 /// Last row ID seen per `"<org>/<log type>"`. Always kept, even with gap detection off, since

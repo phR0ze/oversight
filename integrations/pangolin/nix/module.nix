@@ -5,10 +5,8 @@
 # service, `oversight-pangolin-db` (`oversight helper pangolin-db`), reads it and answers just the
 # agent's fixed questions (names, online clients, log settings, new log and status rows, recent
 # sign-ins without their session IDs) over a socket only the agent may use. It may read any file but
-# sees only that database's directory, read-only, and has no network. The agent's config gets the socket in place of each `dbPath`.
-#
-# A `pangolinWebhook` source (superseded by `pangolinLogs`) must listen on a port from 1024 up, as
-# the agent may not bind lower ones; opening it to the sender is left to the host's firewall.
+# sees only that database's directory, read-only, and has no network. The agent's config gets the
+# socket in place of each `dbPath`.
 #---------------------------------------------------------------------------------------------------
 { config, lib, pkgs, ... }:
 let

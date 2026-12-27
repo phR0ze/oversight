@@ -11,7 +11,6 @@ use std::collections::BTreeMap;
 use std::ffi::OsString;
 use std::fmt::Debug;
 use std::future::Future;
-use std::net::SocketAddr;
 use std::pin::Pin;
 use std::sync::{Arc, Mutex};
 
@@ -57,13 +56,8 @@ pub type Parsed = Result<Box<dyn SourceSpec>, Vec<String>>;
 
 /// A parsed and checked source entry, ready to start
 pub trait SourceSpec: Send + Sync + Debug {
-    /// Addresses it listens on; no two sources may share one
-    fn listens(&self) -> Vec<SocketAddr> {
-        Vec::new()
-    }
-
-    /// Create the source. Fails if it can't start at all, e.g. an unreadable token file, so a
-    /// broken config is reported once at startup rather than in a restart loop.
+    /// Create the source. Fails if it can't start at all, so a broken config is reported once at
+    /// startup rather than in a restart loop.
     fn build(&self) -> anyhow::Result<Arc<dyn Source>>;
 }
 

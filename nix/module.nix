@@ -10,8 +10,6 @@
 # - By each integration's own module (`integrations/<name>/nix/module.nix`, imported below), e.g.
 #   Pangolin's database through a confined helper. Integrations may rewrite source entries before
 #   the agent sees them (`sourceRewrites`) and reuse the agent's confinement (`sandbox`).
-# - Secrets: a source's `tokenFile` is read by systemd and passed on as a credential, so it can
-#   stay readable by root only.
 #
 # Members of `group` can query the agent through its socket, e.g. `oversight events`.
 #
@@ -41,16 +39,9 @@ let
   cfg = config.services.oversight;
   json = pkgs.formats.json { };
 
-  credentialDir = "/run/credentials/oversight.service";
-
-  sources = cfg.settings.sources;
-  withToken = lib.filter (s: s ? tokenFile) sources;
-
-  # What the agent gets instead of paths it can't read: the integrations' rewrites, then secrets
-  # as credentials
-  credential = s: s // lib.optionalAttrs (s ? tokenFile) { tokenFile = "${credentialDir}/${s.id}.token"; };
+  # What the agent gets instead of paths it can't read: the integrations' rewrites
   confined = cfg.settings // {
-    sources = map (s: credential (lib.pipe s cfg.sourceRewrites)) sources;
+    sources = map (s: lib.pipe s cfg.sourceRewrites) cfg.settings.sources;
   };
 
   # The settings written out and validated by the agent itself, both as given, so a mistake in a
@@ -204,15 +195,14 @@ in
     systemd.services.oversight = {
       description = "oversight agent";
       wantedBy = [ "multi-user.target" ];
-      # Not in the boot path's way: sources retry on their own, and webhooks bind with IP_FREEBIND,
-      # so the agent needs no network to start
+      # Not in the boot path's way: sources retry on their own, so the agent needs no network to
+      # start
       serviceConfig = sandbox // {
         ExecStart = "${cfg.package}/bin/oversight agent --config ${configFile}";
         Restart = "always";
         RestartSec = "5s";
         User = "oversight";
         Group = cfg.group;
-        LoadCredential = map (s: "${s.id}.token:${s.tokenFile}") withToken;
         # A state directory left by a version that ran as root is handed over to the user
         StateDirectory = "oversight";
         StateDirectoryMode = "0700";

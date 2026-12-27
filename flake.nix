@@ -48,9 +48,6 @@
                     dbPath = "/var/lib/pangolin/config/db/db.sqlite"; }
                   { type = "pangolinStatus"; id = "pangolin-status";
                     dbPath = "/var/lib/pangolin/config/db/db.sqlite"; }
-                  { type = "pangolinWebhook"; id = "pangolin-stream"; listen = "192.168.10.1:9872";
-                    tokenFile = "/run/secrets/oversight/pangolin-token";
-                    dbPath = "/var/lib/pangolin/config/db/db.sqlite"; }
                   { type = "pangolinClients"; id = "pangolin-clients";
                     dbPath = "/var/lib/pangolin/config/db/db.sqlite"; }
                   { type = "pangolinSessions"; id = "pangolin-sessions";

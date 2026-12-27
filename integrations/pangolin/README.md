@@ -5,13 +5,12 @@ audit logs, site, resource and health check status changes, client connections, 
 Pangolin itself. One of oversight's integrations, see
 [Integrations](../../docs/design.md#integrations).
 
-| Source type        | What it reads                                                                   |
-| ------------------ | ------------------------------------------------------------------------------- |
-| `pangolinLogs`     | the four audit-log tables, see [Audit logs](#audit-logs)                        |
-| `pangolinStatus`   | `statusHistory`, see [Status changes](#status-changes)                          |
-| `pangolinClients`  | the `online` flag of `clients`                                                  |
-| `pangolinSessions` | `session`, see [Sign-ins](#sign-ins)                                            |
-| `pangolinWebhook`  | event streaming, superseded, see [Event streaming](#event-streaming-superseded) |
+| Source type        | What it reads                                            |
+| ------------------ | -------------------------------------------------------- |
+| `pangolinLogs`     | the four audit-log tables, see [Audit logs](#audit-logs) |
+| `pangolinStatus`   | `statusHistory`, see [Status changes](#status-changes)   |
+| `pangolinClients`  | the `online` flag of `clients`                           |
+| `pangolinSessions` | `session`, see [Sign-ins](#sign-ins)                     |
 
 - **Settings**: `src/config.rs`, or `oversight config schema`.
 - **Helper**: `oversight helper pangolin-db`, see [Pangolin's database](#pangolins-database).
@@ -22,8 +21,6 @@ Pangolin itself. One of oversight's integrations, see
 
 ## Checks
 
-- `stream.<id>` (kind `stream`), for a `pangolinWebhook` with `detectGaps`: `warn` for 24 hours
-  after a `stream.gap` event, `ok` otherwise.
 - `site.<id>`, `resource.<id>`, `health_check.<id>` (kinds `site`, `resource`, `health_check`),
   from a `pangolinStatus` source, with the entity's name in `detail`: `ok` online or healthy, `warn`
   degraded, `crit` offline or unhealthy, `unknown` otherwise. Seeded from Pangolin at start; one
@@ -51,7 +48,7 @@ each organization's `settingsLogRetentionDays{Request,Access,Action,Connection}`
 helper every 5 minutes and reports them as a check.
 
 Costs, accepted: it depends on Pangolin's internal schema (as did event streaming, whose payload
-is the raw row), it needs Pangolin's SQLite backend (a Postgres install would need the webhook),
+is the raw row), it needs Pangolin's SQLite backend (a Postgres install isn't supported),
 and the helper below reads more than names.
 
 Every Pangolin source reaches the database the same way. **The agent doesn't open it itself**
@@ -80,10 +77,8 @@ The `pangolinLogs` source reads Pangolin's four audit-log tables, `accessAuditLo
 - **Positions.** The last row ID read from each table is the checkpoint. The first run starts every
   table at its newest row: history isn't imported. A table whose IDs went backwards (Pangolin's
   database replaced) restarts at its newest row, with a warning.
-- **Taking over from the webhook.** A `pangolinWebhook` checkpoint under the same source ID is read
-  as positions (the highest per log type), so switching a source's `type` resumes where its stream
-  left off. The fingerprint `<host>/<source id>/<org>/<log type>/<row id>` is the same for both, so
-  a row seen by both is stored once.
+- **Fingerprints** are `<host>/<source id>/<org>/<log type>/<row id>`, the same the removed
+  webhook source used, so rows it stored aren't stored again.
 - **Cap denied requests.** At most `maxDeniedPerHour` (default 1000) are stored as events per hour
   of row time. The rest are only counted, and a `request.flood` event (category `security`,
   severity `warn`) marks the hour.
@@ -92,8 +87,7 @@ The `pangolinLogs` source reads Pangolin's four audit-log tables, `accessAuditLo
 - **Names** of users, clients and resources come from the same database; without them events carry
   IDs only.
 
-How rows map to events (implemented in `src/audit.rs`, shared with the
-webhook):
+How rows map to events (implemented in `src/audit.rs`):
 
 | Log type           | category                                                                                                                        | action           | outcome            | severity                        | actor / target                                           |
 | ------------------ | ------------------------------------------------------------------------------------------------------------------------------- | ---------------- | ------------------ | ------------------------------- | -------------------------------------------------------- |
@@ -113,22 +107,17 @@ The client-connect source (`pangolinClients`) polls the `online` flag of Pangoli
 (`info`). The set of online clients is its checkpoint; the first run records it without emitting
 events.
 
-## Event streaming (superseded)
+## Event streaming (removed)
 
-The `pangolinWebhook` source received Pangolin's event streaming until `pangolinLogs` replaced it.
-It stays until `pangolinLogs` is verified on the Pangolin VPS (M2.3), then it's removed. Pangolin's
-behavior, as read from the upstream source at tag `1.26.0` (under Pangolin's commercial license,
-read to understand the behavior only, none of it copied):
-- **At-least-once delivery**: every 30 seconds, batches of up to 250 rows per destination and log
-  type; a timeout (30 s), network error or non-2xx response resends the batch later.
-- **Back-off** of 1, 2, 5, 10, then 30 minutes after consecutive failures, kept in memory.
-- **Backlog discarded after 24 hours** of failures; new destinations start at the newest row.
-
-What the source does about it: commits before answering 2xx, removes duplicates by fingerprint,
-raises a `stream.gap` event (`warn`) when row IDs jump between batches (`detectGaps`, off for hosts
-with several organizations, whose IDs skip legitimately), checks the token before reading the body
-(at most 64 connections, 5 seconds for headers, 30 in all, one request each) and binds with
-`IP_FREEBIND` so it can listen on a container bridge's address before the bridge exists.
+Until v0.10.0 a `pangolinWebhook` source received Pangolin's event streaming (Enterprise Edition).
+`pangolinLogs` replaced it, reading the same rows from the database, and it was removed once that
+was verified on a real Pangolin (M2.3). Pangolin's delivery, as read from the upstream source at tag
+`1.26.0` (under Pangolin's commercial license, read to understand the behavior only, none of it
+copied), was why: batches every 30 seconds, resent after a failure with back-off up to 30 minutes,
+and a backlog older than 24 hours discarded, so a long outage lost events. Hosts that ran it can
+drop its listener, token and firewall rule. Only v0.5.0 to v0.9.0 take over the webhook's position:
+run `pangolinLogs` under the same source ID on one of those first, as later versions ignore that
+checkpoint and start at the newest row.
 
 ## Status changes
 

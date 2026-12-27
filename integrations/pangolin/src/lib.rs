@@ -1,6 +1,5 @@
 //! Pangolin: its audit logs, status changes, client connections and sign-ins, all polled from
-//! Pangolin's own SQLite database read-only (see [`db`]), and its event streaming webhook, which
-//! `logs` replaces.
+//! Pangolin's own SQLite database read-only (see [`db`]).
 //! How Pangolin behaves and how its rows become events is in this integration's `README.md`.
 //!
 //! That database is Pangolin's internal schema: names degrade to IDs only if it changes, and a
@@ -20,7 +19,6 @@ pub mod db;
 pub mod logs;
 pub mod sessions;
 pub mod status;
-pub mod webhook;
 
 /// The integration, for `oversight-registry`
 pub struct Pangolin;

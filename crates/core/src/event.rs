@@ -61,8 +61,8 @@ pub struct Event {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub raw_ref: Option<RawRef>,
 
-    /// Deduplication key: two events with the same fingerprint are the same event, e.g. a webhook
-    /// row delivered twice, or the same absence reported by both hubs
+    /// Deduplication key: two events with the same fingerprint are the same event, e.g. a
+    /// database row read twice, or the same absence reported by both hubs
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub fingerprint: Option<String>,
 
@@ -217,7 +217,7 @@ pub struct Origin {
 }
 
 /// Reference to a stored raw payload. Several events can share one, e.g. all the rows of one
-/// webhook batch.
+/// batch read from a database.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, JsonSchema)]
 #[serde(transparent)]
 pub struct RawRef(pub Uuid);

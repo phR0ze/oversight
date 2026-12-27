@@ -10,20 +10,16 @@ oversight-core.workspace = true
 oversight-integration.workspace = true
 oversight-store.workspace = true
 anyhow.workspace = true
-axum.workspace = true
 chrono.workspace = true
 clap.workspace = true
 rusqlite.workspace = true
 schemars.workspace = true
 serde.workspace = true
 serde_json.workspace = true
-socket2.workspace = true
 thiserror.workspace = true
 tokio.workspace = true
 tracing.workspace = true
 
 [dev-dependencies]
-futures-util.workspace = true
 tempfile.workspace = true
 tokio-util.workspace = true
-tower = { version = "0.5", features = ["util"] }

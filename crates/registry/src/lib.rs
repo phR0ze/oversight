@@ -2,8 +2,6 @@
 //! place that names them: adding an application means a crate under `integrations/`, a cargo
 //! feature here and a line in [`INTEGRATIONS`]. See "Integrations" in `docs/design.md`.
 
-use std::collections::HashMap;
-
 use oversight_core::config::{AgentConfig, ConfigError};
 use oversight_integration::{Helper, Integration, SourceSpec, SourceType};
 use serde_json::{Value, json};
@@ -28,7 +26,6 @@ impl Config {
         let agent: AgentConfig = serde_json::from_str(text)?;
         let mut problems = agent.problems();
         let mut sources = Vec::new();
-        let mut listens = HashMap::new();
         for entry in &agent.sources {
             let Some(ty) = source_types().find(|t| t.name == entry.type_name) else {
                 let known: Vec<_> = source_types().map(|t| t.name).collect();
@@ -41,14 +38,7 @@ impl Config {
                 continue;
             };
             match (ty.parse)(entry) {
-                Ok(spec) => {
-                    for addr in spec.listens() {
-                        if listens.insert(addr, entry.id.clone()).is_some() {
-                            problems.push(format!("sources.{}.listen {addr} is used by another source", entry.id));
-                        }
-                    }
-                    sources.push(spec);
-                }
+                Ok(spec) => sources.push(spec),
                 Err(p) => problems.extend(p),
             }
         }
@@ -151,9 +141,7 @@ mod tests {
 
         let p = problems(json!({ "version": 1, "host": "vps-a", "role": "hub", "sources": [
             { "type": "pangolinClients", "id": "dup", "dbPath": "/db", "intervalSecs": 0 },
-            { "type": "pangolinClients", "id": "dup", "dbPath": "db" },
-            { "type": "pangolinWebhook", "id": "a", "listen": "192.168.10.1:9872", "tokenFile": "/t" },
-            { "type": "pangolinWebhook", "id": "b", "listen": "192.168.10.1:9872", "tokenFile": "/t" }
+            { "type": "pangolinClients", "id": "dup", "dbPath": "db" }
         ]}));
         assert_eq!(
             p,
@@ -161,7 +149,6 @@ mod tests {
                 r#"source id "dup" is used more than once"#,
                 "sources.dup.intervalSecs must be greater than 0",
                 "sources.dup.dbPath db must be an absolute path",
-                "sources.b.listen 192.168.10.1:9872 is used by another source",
             ]
         );
     }
@@ -171,10 +158,10 @@ mod tests {
     fn schema_describes_each_source_type() {
         let schema = json_schema();
         let variants = schema["properties"]["sources"]["items"]["oneOf"].as_array().unwrap();
-        let webhook = variants.iter().find(|v| v["title"] == "pangolinWebhook").unwrap();
-        assert_eq!(webhook["properties"]["type"]["const"], "pangolinWebhook");
-        assert_eq!(webhook["required"][0], "type");
-        assert!(webhook["properties"]["tokenFile"].is_object());
-        assert!(schema.to_string().contains("pangolinLogs"));
+        let logs = variants.iter().find(|v| v["title"] == "pangolinLogs").unwrap();
+        assert_eq!(logs["properties"]["type"]["const"], "pangolinLogs");
+        assert_eq!(logs["required"][0], "type");
+        assert!(logs["properties"]["dbSocket"].is_object());
+        assert!(!schema.to_string().contains("pangolinWebhook"));
     }
 }

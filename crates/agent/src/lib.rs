@@ -151,3 +151,58 @@ fn bind_socket(path: &Path) -> anyhow::Result<tokio::net::UnixListener> {
     std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o660))?;
     Ok(listener)
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use oversight_core::config::AgentConfig;
+    use oversight_integration::BoxFuture;
+
+    /// A source that fails as soon as it starts
+    struct Failing;
+
+    impl Source for Failing {
+        fn id(&self) -> &str {
+            "broken"
+        }
+
+        fn run(self: Arc<Self>, _ctx: SourceContext) -> BoxFuture<anyhow::Result<()>> {
+            Box::pin(async { anyhow::bail!("can't read anything") })
+        }
+    }
+
+    #[tokio::test]
+    async fn a_failing_source_is_a_crit_check() {
+        let dir = tempfile::tempdir().unwrap();
+        let config = AgentConfig::from_json(
+            &serde_json::json!({
+                "version": 1, "host": "vps-a", "role": "hub", "dataDir": dir.path(),
+                "sources": [{ "type": "test", "id": "broken" }]
+            })
+            .to_string(),
+        )
+        .unwrap();
+        let store = Store::open(dir.path().join(DB_FILE)).unwrap();
+        let checks = checks::Checks::new(&config);
+        let shutdown = CancellationToken::new();
+        let ctx = SourceContext::new("vps-a", store.clone(), shutdown.clone());
+        let task = tokio::spawn(supervise(Arc::new(Failing), ctx, checks.clone()));
+
+        let mut check = None;
+        for _ in 0..100 {
+            check = checks
+                .current(&store)
+                .await
+                .into_iter()
+                .find(|c| c.id == "source.broken" && c.status == CheckStatus::Crit);
+            if check.is_some() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        let detail = check.expect("source check turns crit").detail.unwrap();
+        assert!(detail.contains("can't read anything"), "{detail}");
+        shutdown.cancel();
+        task.await.unwrap();
+    }
+}

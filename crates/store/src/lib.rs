@@ -3,8 +3,8 @@
 //!
 //! - **One writer.** All writes go through a dedicated thread that takes every request queued at
 //!   that moment and commits them in one transaction (group commit), then answers each request.
-//!   A caller's `write` only returns once its data is durable, which is what lets a webhook
-//!   acknowledge a delivery safely.
+//!   A caller's `write` only returns once its data is durable, which is what lets a source move
+//!   its checkpoint past what it read, or a receiver acknowledge a delivery, safely.
 //! - **Atomic batches.** A [`WriteBatch`] holds a raw payload, the events parsed from it, counters
 //!   and the source's new checkpoint, so a source never records progress without the data behind
 //!   it.
@@ -172,8 +172,8 @@ impl Store {
         // existing one is switched over by a VACUUM in its migration
         conn.pragma_update(None, "auto_vacuum", "INCREMENTAL")?;
         conn.pragma_update(None, "journal_mode", "WAL")?;
-        // FULL: a commit survives power loss, not just a crash, since webhooks are acknowledged
-        // after it and never resent
+        // FULL: a commit survives power loss, not just a crash, since checkpoints move and
+        // deliveries are acknowledged after it, and what they cover is never read or sent again
         conn.pragma_update(None, "synchronous", "FULL")?;
         schema::migrate(&mut conn, &path)?;
 

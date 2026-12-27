@@ -6,8 +6,7 @@
 //!   with the batch's events, so every row is handled once. Row IDs are assigned in commit order
 //!   (SQLite has one writer), so nothing is skipped behind the position.
 //! - **First run.** Without a checkpoint, every table starts at its newest row, like a new event
-//!   streaming destination: history isn't imported. A `pangolinWebhook` checkpoint under the same
-//!   source ID is taken over, so switching from the webhook resumes where its stream left off.
+//!   streaming destination: history isn't imported.
 //! - **A table whose IDs went backwards** (Pangolin's database replaced) restarts at its newest row.
 //! - **Log settings.** Pangolin writes no rows for a log whose retention an organization leaves at 0,
 //!   the default for all but request logs, so an empty table can mean the log is off. A
@@ -27,7 +26,6 @@ use serde::{Deserialize, Serialize};
 
 use super::audit::{self, LogRow, Positions};
 use super::db::{DbError, LogRetention, PangolinDb, Table};
-use super::webhook;
 use oversight_integration::{BoxFuture, LiveChecks, Source, SourceContext};
 
 /// Rows read from one table at a time. Pangolin's event streaming sends batches of 250.
@@ -58,20 +56,9 @@ struct Progress {
 }
 
 impl Progress {
-    /// This source's checkpoint, or a webhook's: its positions per organization and log type
-    /// become one per log type
+    /// This source's checkpoint
     fn parse(text: &str) -> Option<Self> {
-        if let Ok(p) = serde_json::from_str(text) {
-            return Some(p);
-        }
-        let stream = webhook::Progress::parse(text).ok()?;
-        let mut tables = BTreeMap::new();
-        for (key, id) in stream.rows {
-            let log_type = key.rsplit_once('/').map_or(key.as_str(), |(_, t)| t).to_owned();
-            let last = tables.entry(log_type).or_insert(id);
-            *last = (*last).max(id);
-        }
-        Some(Self { tables, denied: stream.denied })
+        serde_json::from_str(text).ok()
     }
 }
 
@@ -466,12 +453,7 @@ mod tests {
     }
 
     #[test]
-    fn takes_over_a_webhook_checkpoint() {
-        let p =
-            Progress::parse(r#"{"rows":{"org-1/access":102,"org-2/access":90,"org-1/request":2002},"denied":{"1":3}}"#)
-                .unwrap();
-        assert_eq!(p.tables, BTreeMap::from([("access".into(), 102), ("request".into(), 2002)]));
-        assert_eq!(p.denied[&1], 3);
+    fn reads_its_own_checkpoint() {
         let own = Progress { tables: BTreeMap::from([("action".into(), 5)]), denied: BTreeMap::new() };
         assert_eq!(Progress::parse(&serde_json::to_string(&own).unwrap()).unwrap(), own);
         assert!(Progress::parse("nope").is_none());

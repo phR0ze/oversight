@@ -5,10 +5,8 @@
   "retention": { "eventDays": 400 },
   "sources": [
     {
-      "type": "pangolinWebhook",
+      "type": "pangolinLogs",
       "id": "pangolin",
-      "listen": "192.168.10.1:9872",
-      "tokenFile": "/run/secrets/oversight/pangolin-token",
       "dbPath": "/var/lib/pangolin/config/db/db.sqlite"
     },
     {

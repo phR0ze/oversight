@@ -3,8 +3,8 @@
 Oversight collects health and security events from a small fleet of self-hosted Linux machines,
 stores them, and serves them to a command line client and (later) a mobile and desktop app.
 
-Status: **in development**. M0 to M2.3 are built (see [v1 milestones](#v1-milestones)); later parts
-of this document are still plans.
+Status: **in development**. M0 to M2.3 are done and M2.4 is built (see
+[v1 milestones](#v1-milestones)); later parts of this document are still plans.
 
 > All hostnames, domains and addresses in this document are placeholders (`example.com`,
 > `192.168.x.x`, `vps-a`, `vps-b`, `homelab`). Never commit real ones, see [Privacy](#privacy).
@@ -265,7 +265,7 @@ SQLite in WAL mode, one store per agent (`events.db` in the data directory).
 - **Single writer thread with group commit.** Each time it wakes, it takes every write request
   queued at that moment (up to 256) and commits them in one transaction, then answers each. There
   is no fixed delay: under load requests queue up and share commits, and a lone request commits
-  at once. `synchronous=FULL`, so an acknowledged webhook survives power loss, not just a crash.
+  at once. `synchronous=FULL`, so a moved checkpoint survives power loss, not just a crash.
 - **Atomic batches.** A write holds a raw payload, the events parsed from it, counters and the
   source's new checkpoint, committed together, so a source never records progress without its
   data.
@@ -317,7 +317,7 @@ Overridable per host in Nix.
 | rollups, per hour          | as events | as events                  |
 
 The agent's retention job runs a minute after startup and then daily. It deletes events by event
-time and raw payloads by receive time, a chunk of 2000 at a time through the writer so webhook
+time and raw payloads by receive time, a chunk of 2000 at a time through the writer so sources'
 commits aren't held up, then runs `PRAGMA incremental_vacuum`. Minute rollups are kept for a
 fixed 14 days, which is as far back as statistics with buckets under an hour can go.
 
@@ -470,8 +470,8 @@ attention. Example: a nightly backup that stops a service, which Pangolin then r
 - **Port 9873/tcp** by default, configurable. The NixOS module opens it in the firewall only with
   `openFirewall = true`.
 - **Bounded before authentication**: every network listener limits connections, header and total
-  time, and reads nothing it doesn't need before it knows who is asking (as the webhook does since
-  0.4.0).
+  time, and reads nothing it doesn't need before it knows who is asking (as the Pangolin webhook did from
+  0.4.0 until its removal).
 - **Access is recorded**: remote connections and rejected keys become events, with rejections
   summarized so they can't flood the store. Removing a key also closes its open streams.
 
@@ -644,8 +644,8 @@ something working and deployable.
 configs correctly.
 
 ### M1: One agent with Pangolin data and a local CLI
-**Status: built** (v0.2.0), tested locally against a synthetic Pangolin batch. Done once verified
-on a staging VM or the Pangolin VPS (see M2.3) with real Pangolin deliveries.
+**Status: done** (v0.2.0), verified on the Pangolin VPS with real Pangolin data (2026-12-26, see
+M2.3). Its webhook source was later replaced by `pangolinLogs` and removed (v0.10.0).
 
 - `Source` trait with checkpoints.
 - Pangolin webhook source: event parsing, persist before acknowledging, read-only name lookups in
@@ -659,8 +659,8 @@ on a staging VM or the Pangolin VPS (see M2.3) with real Pangolin deliveries.
 displays its full detail.
 
 ### M2: Query API, statistics and live stream
-**Status: built** (v0.3.0), tested locally with a synthetic week of events. Done once verified on
-the staging VM or the Pangolin VPS (see M2.3) with a week of real Pangolin deliveries.
+**Status: done** (v0.3.0), verified on the Pangolin VPS (2026-12-26): `stats` over a week of real
+Pangolin data and `events -f` live.
 
 - Store schema version 2, migrated in place: sequence numbers, indexed generated columns, rollup
   tables, trigram full-text search, incremental auto-vacuum.
@@ -676,20 +676,22 @@ the staging VM or the Pangolin VPS (see M2.3) with a week of real Pangolin deliv
 events.
 
 ### M2.1: Hardening
-**Status: built** (v0.4.0), tested locally and in a NixOS VM. Done once verified on the staging VM
-(or the Pangolin VPS, see M2.3), together with M2.
+**Status: done** (v0.4.0), verified on the Pangolin VPS (2026-12-26) after two weeks on real
+Pangolin data: no capabilities, `systemd-analyze security` exposure 1.1 for the agent and 0.8 for
+the helper, private data files, and Pangolin's database hidden from the agent.
 
 - The agent runs unprivileged; the `pangolin-db` helper for Pangolin's database.
 - Redaction before storing; stored payloads hold only rows that became events.
 - Control characters escaped in all CLI output.
-- Webhook: token before body, connection limits and timeouts.
+- Webhook: token before body, connection limits and timeouts (removed with the webhook in v0.10.0).
 - Hourly cap on stored denied requests, database size limit, `store.size` and `disk.data` checks.
 - Private database files; SQLite with the fix for RUSTSEC-2026-0459; `just audit`, `just vm-test`.
 
 **Done when** the staging VM runs a week of real Pangolin deliveries on it.
 
 ### M2.2: Post-quantum cryptography
-**Status: built** (v0.8.0), tested locally and in a NixOS VM.
+**Status: done** (v0.8.0), tested locally and in a NixOS VM; on the Pangolin VPS the agent created
+its ML-DSA-87 identity key on first start (2026-12-26).
 
 - [Cryptography](#cryptography) policy following CNSA 2.0, with the `tls` config section.
 - `oversight-tls`: identity keys (ML-DSA-87 by default, P-384 as fallback), key pins, and rustls
@@ -700,15 +702,21 @@ events.
 keys, and refuse classical-only key exchange, AES-128, and unknown, Ed25519 or P-256 keys.
 
 ### M2.3: Pangolin from its database, verified on the Pangolin VPS
-**Status: built** (v0.5.0), tested locally and in a NixOS VM. Done once verified on the Pangolin
-VPS.
+**Status: done** (v0.5.0), verified on the Pangolin VPS on 0.8.0 (2026-12-26):
+- logins: real access-log rows became events once each, with names, 5 s after Pangolin wrote them.
+  Pangolin writes no access row for a sign-in to Pangolin itself, so a live sign-in is M2.4's test;
+- stopping a site's Newt with the agent stopped: `site.offline` and the unhealthy resources and
+  health checks behind it, each once, after the agent started; `site.online` 8 s after Pangolin
+  recorded it, and every check back to `ok`;
+- `health_check.unhealthy` from a real nightly failure;
+- the `pangolinWebhook` source removed in v0.10.0.
 
 Replaces the event streaming webhook with reads of Pangolin's database, adds status changes, then
 runs on the Pangolin VPS itself, alongside the existing receiver (see
 [Interim alerting](#interim-alerting)), before M3 starts.
 
 - `pangolinLogs` source: the four audit-log tables read through the helper, positions per table,
-  takes over a webhook checkpoint, mapped as in
+  took over the webhook's checkpoint, mapped as in
   [Pangolin audit logs](../integrations/pangolin/README.md#audit-logs).
 - `pangolinStatus` source: `statusHistory` read the same way, mapped as in
   [Pangolin status changes](../integrations/pangolin/README.md#status-changes).
@@ -720,7 +728,8 @@ runs on the Pangolin VPS itself, alongside the existing receiver (see
 - `just run` polls a stand-in Pangolin database; `nix/test.nix` reads synthetic rows through the
   helper in the VM.
 - On the VPS: `pangolinLogs`, `pangolinStatus` and `pangolinClients`, nothing to set up in Pangolin.
-- Once verified, the `pangolinWebhook` source is removed with its listener, token and firewall rule.
+- Once verified, the `pangolinWebhook` source is removed with its listener, token and firewall rule
+  (done in v0.10.0, see [Event streaming](../integrations/pangolin/README.md#event-streaming-removed)).
 
 **Done when**, on the Pangolin VPS:
 - a login through Pangolin shows in `oversight events` within `intervalSecs`, with names;
