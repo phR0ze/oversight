@@ -56,6 +56,7 @@ testers.runNixOSTest {
           { type = "pangolinLogs"; id = "pangolin"; dbPath = "${dbDir}/db.sqlite"; intervalSecs = 1; }
           { type = "pangolinStatus"; id = "status"; dbPath = "${dbDir}/db.sqlite"; intervalSecs = 1; }
           { type = "pangolinClients"; id = "clients"; dbPath = "${dbDir}/db.sqlite"; intervalSecs = 1; }
+          { type = "pangolinSessions"; id = "sessions"; dbPath = "${dbDir}/db.sqlite"; intervalSecs = 1; }
         ];
       };
     };
@@ -83,7 +84,7 @@ testers.runNixOSTest {
         assert machine.succeed("systemctl show -P NRestarts oversight.service").strip() == "0"
         assert events() == [], events()
 
-    with subtest("logs, status and online clients come through the helper"):
+    with subtest("logs, status, online clients and sign-ins come through the helper"):
         machine.succeed("systemctl start fake-pangolin.service")
         machine.wait_for_file("${dbDir}/db.sqlite-shm")
         # Every table first, or rows written before its first read count as history. The first lookup
@@ -91,10 +92,12 @@ testers.runNixOSTest {
         for log_type in ["access", "action", "connection", "request"]:
             machine.wait_until_succeeds(f"journalctl -u oversight | grep 'starting {log_type} logs'")
         machine.wait_until_succeeds("journalctl -u oversight | grep 'starting at status row'")
+        machine.wait_until_succeeds("journalctl -u oversight | grep 'starting at the newest session'")
         run_sql("${fixtures}/pangolin-rows.sql")
         # Rows are committed one by one, so a table read just before its rows waits for the next poll
         machine.wait_until_succeeds("runuser -u alice -- oversight events --json --source pangolin | jq -s -e 'length == 5'")
         assert events("--action request.denied")[0]["target"]["name"] == "Cloud", events()
+        machine.wait_until_succeeds("runuser -u alice -- oversight events --json --source sessions --action login | grep -q alice")
         machine.succeed("echo \"INSERT INTO statusHistory (entityType, entityId, orgId, status, timestamp) "
           "VALUES ('site', 42, 'org-1', 'offline', strftime('%s', 'now'));\" > /tmp/offline.sql")
         run_sql("/tmp/offline.sql")
@@ -112,6 +115,13 @@ testers.runNixOSTest {
           "runuser -u alice -- oversight show --json $id; done")
         assert "[redacted]" in dump and "s3cr3t" not in dump, dump
         machine.fail("grep -rqa s3cr3t /var/lib/oversight")
+
+    with subtest("session IDs never leave Pangolin's database"):
+        assert "fake-session-" in machine.succeed("${python3.interpreter} -c 'import sqlite3; "
+          "print(sqlite3.connect(\"file:${dbDir}/db.sqlite?mode=ro\", uri=True).execute(\"SELECT id FROM session\").fetchall())'")
+        dump = machine.succeed("runuser -u alice -- oversight events --json --source sessions")
+        assert "fake-session-" not in dump and "expiresAt" not in dump, dump
+        machine.fail("grep -rqa fake-session- /var/lib/oversight")
 
     agent = machine.succeed("systemctl show -P MainPID oversight.service").strip()
     helper = machine.succeed("systemctl show -P MainPID oversight-pangolin-db.service").strip()
@@ -185,7 +195,7 @@ testers.runNixOSTest {
     with subtest("checks"):
         machine.succeed("runuser -u alice -- oversight checks --json | jq -e "
           "'[.[0].checks[] | select(.id == \"source.pangolin\" or .id == \"source.status\" or .id == \"source.clients\" "
-          "or .id == \"store.size\" or .id == \"disk.data\") | .status] | length == 5 and (map(. == \"ok\") | all)' >&2")
+          "or .id == \"source.sessions\" or .id == \"store.size\" or .id == \"disk.data\") | .status] | length == 6 and (map(. == \"ok\") | all)' >&2")
 
     with subtest("Pangolin restarts"):
         machine.succeed("systemctl stop fake-pangolin.service; rm /run/client-online")

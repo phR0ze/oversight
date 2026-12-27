@@ -1,6 +1,6 @@
 [package]
 name = "oversight-pangolin"
-description = "Pangolin integration for oversight: audit logs, status changes and clients from its database"
+description = "Pangolin integration for oversight: audit logs, status changes, clients and sign-ins from its database"
 version.workspace = true
 edition.workspace = true
 license.workspace = true

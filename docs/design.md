@@ -130,7 +130,7 @@ run and with which parameters.
 
 | Source       | Mechanism                                                                        | Example uses                                                            |
 | ------------ | -------------------------------------------------------------------------------- | ----------------------------------------------------------------------- |
-| SQLite read  | read-only queries against another application's database                         | Pangolin audit logs, status history and client online state             |
+| SQLite read  | read-only queries against another application's database                         | Pangolin audit logs, status history, client online state and sign-ins   |
 | journal      | native `sd-journal` or `journalctl -o json -f --after-cursor`, cursor saved      | sshd, firewall/geo-block drops, kernel messages                         |
 | D-Bus        | subscription to systemd unit state changes                                       | failed units, instantly instead of polling                              |
 | file tail    | inode + offset saved, handles rotation                                           | reverse proxy access and WAF logs                                       |
@@ -619,8 +619,8 @@ domains and names before they are committed.
 
 ## Migration
 
-1. **First**: the Pangolin integration (audit logs, status changes and client connections, read from
-   Pangolin's database) moves into the agent.
+1. **First**: the Pangolin integration (audit logs, status changes, client connections and sign-ins,
+   read from Pangolin's database) moves into the agent.
 2. **Later**: existing host checks (failed units, containers, backups, image updates, public IP,
    security digest) move from shell scripts into agent sources.
 3. **Last**: the existing ntfy-based notifications are removed once the app has proven reliable.
@@ -729,6 +729,26 @@ runs on the Pangolin VPS itself, alongside the existing receiver (see
 - a failing health check shows `health_check.unhealthy`;
 - logins and status changes made while the agent is stopped appear once after it starts;
 - the done-when checks of M1, M2 and M2.1 pass on the VPS too, which closes those milestones.
+
+### M2.4: Pangolin sign-ins
+**Status: built** (v0.9.0), tested locally and in a NixOS VM. Done once verified on the Pangolin
+VPS.
+
+Pangolin records no audit row when someone signs in to Pangolin itself, so a CLI sign-in showed only
+as the later `client.connect`.
+
+- `pangolinSessions` source: Pangolin's `session` table read through the helper with a 5-minute
+  look-back window, mapped as in [Pangolin sign-ins](../integrations/pangolin/README.md#sign-ins):
+  `login` for each new session, `device.approve` when a browser session approves a device's code.
+- `pangolin-db` helper: sessions issued since a given time, never their ID (the hash of the
+  session's token) or expiry.
+- `just signin web|device` adds sign-ins to the stand-in database for `just run`.
+- Proposals for the rest of Pangolin's state, in
+  [Not covered yet](../integrations/pangolin/README.md#not-covered-yet-proposals).
+
+**Done when**, on the Pangolin VPS, a dashboard sign-in shows as `login`, and a CLI sign-in as a
+`login` and `device.approve` from the browser and a `login` from the client, each within
+`intervalSecs`.
 
 ### M3: Remote access over mTLS
 - mTLS listener on port 9873 with the M2.2 configs, limits before authentication.

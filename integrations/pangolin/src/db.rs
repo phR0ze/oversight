@@ -10,6 +10,8 @@
 //! - **rows**: the rows of one of a fixed set of log tables after a given row ID, and the newest ID
 //! - **latest status**: the latest status of each site, resource and health check that still exists
 //! - **log retention**: each organization's retention setting for the audit logs that are read
+//! - **sessions**: sign-ins to Pangolin issued since a given time, without the session's ID or
+//!   expiry
 //!
 //! Pangolin runs its database in WAL mode. While Pangolin has it open, SQLite can read it without
 //! being able to write anything, sharing Pangolin's existing `-shm` file.
@@ -42,6 +44,10 @@ const ROWS_BUDGET: usize = (MAX_MESSAGE / 2) as usize;
 
 /// Longest text value passed on; longer ones are cut, so no single row can outgrow an answer
 const MAX_TEXT: usize = 64 * 1024;
+
+/// Longest text value of a session passed on. Pangolin keeps user agents to 1024 characters, so
+/// this cuts nothing it wrote, and keeps [`MAX_ROWS`] sessions well under [`MAX_MESSAGE`].
+const MAX_SESSION_TEXT: usize = 1024;
 
 /// Least time the helper runs before it exits over a missing database, so that being asked often
 /// doesn't make systemd start it over and over
@@ -195,6 +201,32 @@ pub struct LogRetention {
     pub days: BTreeMap<Table, i64>,
 }
 
+/// A sign-in to Pangolin: a row of its `session` table, without the row's ID (the hash of the
+/// session's token) or expiry, which never leave the database
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct Session {
+    pub user_id: String,
+    pub username: Option<String>,
+    /// Unix milliseconds
+    pub issued_at: i64,
+    /// Whether this session approved a device's sign-in. Pangolin sets it on the approving browser
+    /// session, up to 5 minutes after it was issued, never on the device's own session.
+    pub device_auth_used: bool,
+    pub ip: Option<String>,
+    pub user_agent: Option<String>,
+    pub country_code: Option<String>,
+    pub asn: Option<i64>,
+}
+
+/// Sessions issued since a given time
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct Sessions {
+    /// Oldest first; sessions without an issue time are left out
+    pub sessions: Vec<Session>,
+    /// The newest issue time of any session, `None` while there is none
+    pub newest: Option<i64>,
+}
+
 #[derive(Debug, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 enum Request {
@@ -208,6 +240,12 @@ enum Request {
     },
     LatestStatus,
     LogRetention,
+    /// Up to `limit` (at most [`MAX_ROWS`]) sessions issued at or after `since`, in Unix
+    /// milliseconds
+    Sessions {
+        since: i64,
+        limit: u32,
+    },
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -218,6 +256,7 @@ enum Answer {
     Rows(Rows),
     LatestStatus(Vec<Status>),
     LogRetention(Vec<LogRetention>),
+    Sessions(Sessions),
     /// The database file doesn't exist (yet)
     Missing,
     Failed(String),
@@ -289,6 +328,15 @@ impl PangolinDb {
     pub async fn log_retention(&self) -> Result<Vec<LogRetention>, DbError> {
         match self.ask(Request::LogRetention).await? {
             Answer::LogRetention(orgs) => Ok(orgs),
+            other => Err(unexpected(other)),
+        }
+    }
+
+    /// Up to `limit` sessions issued at or after `since` (Unix milliseconds), oldest first, and the
+    /// newest issue time. A `limit` of 0 only asks for the newest issue time.
+    pub async fn sessions(&self, since: i64, limit: u32) -> Result<Sessions, DbError> {
+        match self.ask(Request::Sessions { since, limit }).await? {
+            Answer::Sessions(sessions) => Ok(sessions),
             other => Err(unexpected(other)),
         }
     }
@@ -366,6 +414,7 @@ fn answer(db: &Path, request: Request) -> Answer {
         Request::Rows { table, after, limit } => rows(&conn, table, after, limit).map(Answer::Rows),
         Request::LatestStatus => latest_status(&conn).map(Answer::LatestStatus),
         Request::LogRetention => log_retention(&conn).map(Answer::LogRetention),
+        Request::Sessions { since, limit } => sessions(&conn, since, limit).map(Answer::Sessions),
     });
     result.unwrap_or_else(|e| Answer::Failed(e.to_string()))
 }
@@ -482,6 +531,42 @@ fn log_retention(conn: &Connection) -> rusqlite::Result<Vec<LogRetention>> {
         Ok(LogRetention { org_id: r.get(0)?, name: r.get(1)?, days })
     })?
     .collect()
+}
+
+/// Named columns only: `id` is the hash of the session's token, which must not leave the database
+fn sessions(conn: &Connection, since: i64, limit: u32) -> rusqlite::Result<Sessions> {
+    let newest = conn.query_row("SELECT MAX(issuedAt) FROM session", [], |r| r.get(0))?;
+    let mut stmt = conn.prepare(
+        r#"SELECT s.userId, u.username, s.issuedAt, s.deviceAuthUsed, s.ip, s.userAgent, s.countryCode, s.asn
+           FROM session s LEFT JOIN "user" u ON u.id = s.userId
+           WHERE s.issuedAt >= ?1
+           ORDER BY s.issuedAt, s.rowid
+           LIMIT ?2"#,
+    )?;
+    let text = |r: &rusqlite::Row, i| -> rusqlite::Result<Option<String>> {
+        Ok(r.get::<_, Option<String>>(i)?.map(|mut t| {
+            if t.len() > MAX_SESSION_TEXT {
+                t.truncate(t.floor_char_boundary(MAX_SESSION_TEXT));
+                t.push_str("…[cut]");
+            }
+            t
+        }))
+    };
+    let sessions = stmt
+        .query_map(rusqlite::params![since, limit.min(MAX_ROWS)], |r| {
+            Ok(Session {
+                user_id: r.get(0)?,
+                username: text(r, 1)?,
+                issued_at: r.get(2)?,
+                device_auth_used: r.get(3)?,
+                ip: text(r, 4)?,
+                user_agent: text(r, 5)?,
+                country_code: text(r, 6)?,
+                asn: r.get(7)?,
+            })
+        })?
+        .collect::<Result<_, _>>()?;
+    Ok(Sessions { sessions, newest })
 }
 
 fn latest_status(conn: &Connection) -> rusqlite::Result<Vec<Status>> {
@@ -667,6 +752,51 @@ mod tests {
                 ("resource", 7, "degraded", Some("Cloud"), None),
             ]
         );
+    }
+
+    #[tokio::test]
+    async fn sessions_leave_their_id_and_expiry_behind() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join("db.sqlite");
+        let pangolin = testdb::create(&db);
+        pangolin
+            .execute_batch(
+                r#"INSERT INTO session (id, userId, expiresAt, issuedAt, deviceAuthUsed, ip, userAgent, countryCode, asn)
+                   VALUES ('fake-session-id-1', 'u1x9k2p8q7', 9999999999999, 1790000000000, 0, '192.0.2.10',
+                           'Mozilla/5.0', 'US', 64496),
+                          ('fake-session-id-2', 'u1x9k2p8q7', 9999999999999, NULL, 0, '192.0.2.11', NULL, NULL, NULL),
+                          ('fake-session-id-3', 'u1x9k2p8q7', 9999999999999, 1790000060000, 1, '192.0.2.12',
+                           NULL, NULL, NULL);"#,
+            )
+            .unwrap();
+        let socket = dir.path().join("s");
+        let listener = UnixListener::bind(&socket).unwrap();
+        let path = db.clone();
+        std::thread::spawn(move || serve(listener, &path, MIN_UPTIME));
+
+        for source in [PangolinDb::File(db.clone()), PangolinDb::Helper(socket.clone())] {
+            let all = source.sessions(0, MAX_ROWS).await.unwrap();
+            assert_eq!(all.newest, Some(1_790_000_060_000));
+            let ips: Vec<_> = all.sessions.iter().map(|s| s.ip.as_deref().unwrap()).collect();
+            assert_eq!(ips, ["192.0.2.10", "192.0.2.12"], "a session without an issue time is skipped");
+            assert_eq!(all.sessions[0].username.as_deref(), Some("alice"));
+            assert_eq!((all.sessions[0].device_auth_used, all.sessions[1].device_auth_used), (false, true));
+            assert_eq!(all.sessions[0].asn, Some(64496));
+            let later = source.sessions(1_790_000_060_000, MAX_ROWS).await.unwrap();
+            assert_eq!(later.sessions.len(), 1, "the start is included");
+            let newest = source.sessions(0, 0).await.unwrap();
+            assert_eq!((newest.sessions.len(), newest.newest), (0, Some(1_790_000_060_000)));
+        }
+
+        // What the helper sends, byte for byte
+        let mut stream = std::os::unix::net::UnixStream::connect(&socket).unwrap();
+        stream.write_all(b"{\"sessions\":{\"since\":0,\"limit\":500}}\n").unwrap();
+        let mut reply = String::new();
+        stream.read_to_string(&mut reply).unwrap();
+        assert!(reply.contains("192.0.2.10"), "{reply}");
+        for leak in ["fake-session-id", "expires", "9999999999999", "\"id\""] {
+            assert!(!reply.contains(leak), "{leak} in {reply}");
+        }
     }
 
     #[test]

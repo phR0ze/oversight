@@ -1,15 +1,17 @@
 # Pangolin integration
 
 Watches a [Pangolin](https://github.com/fosrl/pangolin) server from its own SQLite database: the
-audit logs, site, resource and health check status changes, and client connections. One of
-oversight's integrations, see [Integrations](../../docs/design.md#integrations).
+audit logs, site, resource and health check status changes, client connections, and sign-ins to
+Pangolin itself. One of oversight's integrations, see
+[Integrations](../../docs/design.md#integrations).
 
-| Source type       | What it reads                                                                   |
-| ----------------- | ------------------------------------------------------------------------------- |
-| `pangolinLogs`    | the four audit-log tables, see [Audit logs](#audit-logs)                        |
-| `pangolinStatus`  | `statusHistory`, see [Status changes](#status-changes)                          |
-| `pangolinClients` | the `online` flag of `clients`                                                  |
-| `pangolinWebhook` | event streaming, superseded, see [Event streaming](#event-streaming-superseded) |
+| Source type        | What it reads                                                                   |
+| ------------------ | ------------------------------------------------------------------------------- |
+| `pangolinLogs`     | the four audit-log tables, see [Audit logs](#audit-logs)                        |
+| `pangolinStatus`   | `statusHistory`, see [Status changes](#status-changes)                          |
+| `pangolinClients`  | the `online` flag of `clients`                                                  |
+| `pangolinSessions` | `session`, see [Sign-ins](#sign-ins)                                            |
+| `pangolinWebhook`  | event streaming, superseded, see [Event streaming](#event-streaming-superseded) |
 
 - **Settings**: `src/config.rs`, or `oversight config schema`.
 - **Helper**: `oversight helper pangolin-db`, see [Pangolin's database](#pangolins-database).
@@ -56,12 +58,13 @@ Every Pangolin source reaches the database the same way. **The agent doesn't ope
 (`dbSocket`): it also holds password hashes and sessions, and writing to it decides who may log in.
 `oversight helper pangolin-db`, a separate process without network access, answers fixed questions
 over a Unix socket only the agent may use: names for given IDs, the clients online now, the rows of
-one of the four audit-log tables or `statusHistory` after a given row ID (at most 500), and the
-latest status of each site, resource and health check. Table names come from a fixed list, never
-from the request. The database is in WAL mode, but SQLite can read it without write access as long
-as Pangolin has it open, since the `-shm` and `-wal` files then exist. While Pangolin is stopped,
-reads fail and are retried. `dbPath`, where the agent opens the file itself, remains for setups
-without the helper.
+one of the four audit-log tables or `statusHistory` after a given row ID (at most 500), the latest
+status of each site, resource and health check, each organization's log retention, and the
+sessions issued since a given time (at most 500, without their ID or expiry, see
+[Sign-ins](#sign-ins)). Table names come from a fixed list, never from the request. The database
+is in WAL mode, but SQLite can read it without write access as long as Pangolin has it open, since
+the `-shm` and `-wal` files then exist. While Pangolin is stopped, reads fail and are retried.
+`dbPath`, where the agent opens the file itself, remains for setups without the helper.
 
 Row IDs are SQLite auto-increment keys assigned in commit order (SQLite has one writer), so a row
 never appears behind a position already read.
@@ -194,3 +197,82 @@ Source behavior:
 
 The target is the entity (`site`, `resource` or `health_check`), named from Pangolin's `sites`,
 `resources` and `targetHealthCheck` tables. Nothing needs configuring on the Pangolin side.
+
+## Sign-ins
+
+Pangolin writes no audit row when someone signs in to Pangolin itself, from the dashboard or from a
+client: `accessAuditLog` only has logins to resources through Pangolin's auth page. Each sign-in
+does create a row in its `session` table: on a real `1.28.3` host, a browser sign-in made a
+`session` row with `deviceAuthUsed` 0 and no `accessAuditLog` row. Its behavior, as read from the
+upstream source at tag `1.28.3` (under Pangolin's commercial license, read to understand the
+behavior only, none of it copied), unchanged in `1.29.0-rc.0`:
+
+- **Created** by every way of signing in: password (after any two-factor code), signup, security
+  key, OIDC callback, a device's code exchange, and the integration API's `createUserSession` (an
+  API key minting a session for a user, with no IP or user agent). `issuedAt` (Unix milliseconds)
+  comes from Pangolin's clock just before the insert; `ip`, `userAgent` (cut to 1024 characters),
+  `countryCode` and `asn` from the request. The row's `id` is the SHA-256 of the session's token.
+- **Refreshed** by moving `expiresAt` only, once half the session's length has passed. `issuedAt`
+  never changes, so a session is reported once.
+- **Deleted** at logout, when a user's sessions are revoked, when an expired session is presented,
+  and by Pangolin's periodic cleanup of expired rows. A session deleted within one poll of being
+  created isn't seen, e.g. a device's session that Pangolin revokes at once because the IdP sign-in
+  that approved it no longer holds.
+- **`issuedAt` is NULL** for sessions from before `1.12`, which added the column. They're skipped.
+- **The device-code flow makes two sessions.** A client (the CLI, desktop or mobile app) asks for a
+  code. The user signs in to the dashboard in a browser, an ordinary session, and enters the code.
+  Pangolin accepts it only from a session at most 5 minutes old that hasn't approved a device
+  before, and then sets that browser session's `deviceAuthUsed` to 1. The client, polling, gets a
+  new session of its own, created like any other: `deviceAuthUsed` 0, the client's IP and user
+  agent. So `deviceAuthUsed` means "this browser session approved a device", it changes after the
+  row is written, and nothing in a row marks a device's own session.
+
+**Decision: report each new session as `login`, and a browser session approving a device as
+`device.approve`.** A `device` / `web` label from `deviceAuthUsed` was rejected: the flag is on the
+other session, and set after a 10-second poll has usually read the row. The user agent tells a
+client from a browser in practice.
+
+Source behavior (`pangolinSessions`):
+- **Poll** every `intervalSecs` (default 10) for the sessions issued in the 5 minutes before the
+  newest one seen, through the helper, 500 at a time. Reading the window again catches a browser
+  session approving a device after it was first read, and sessions committed out of `issuedAt`
+  order.
+- **Checkpoint**: the newest `issuedAt`, and each session in the window with whether it had
+  approved a device. Events and the checkpoint commit together. The first run records the window
+  without events, so history isn't imported.
+- **Fingerprint** `<host>/<source id>/session/<userId>/<issuedAt>/<ip>`, with `/approve` appended
+  for `device.approve`. The session's ID is never read, so two sessions of one user from one IP in
+  the same millisecond are one event.
+- **Checks**: `source.<id>` only.
+
+| action           | when                                                          | category | outcome | severity | time                   |
+| ---------------- | ------------------------------------------------------------- | -------- | ------- | -------- | ---------------------- |
+| `login`          | a session not seen before                                     | `auth`   | success | `notice` | `issuedAt`             |
+| `device.approve` | a session's `deviceAuthUsed` turns 1, or is 1 when first seen | `auth`   | success | `notice` | when the agent noticed |
+
+Both carry the user as actor (named from `user`), the session's `ip`, `countryCode` and `asn` as
+origin, and its `userAgent`, redacted like every row, as `attrs.user_agent`. `device.approve` adds
+`attrs.session_issued_at`. A CLI sign-in thus shows as a `login` from the browser, a
+`device.approve` from the same browser within 5 minutes, and a `login` from the client, followed by
+its `client.connect` from `pangolinClients`.
+
+## Not covered yet (proposals)
+
+Other Pangolin state worth watching, not built. Where Pangolin keeps it is as of `1.28.3`. The last
+column says whether the `pangolin-db` helper could answer it as one more fixed question without
+passing on secrets.
+
+| What                                                                                      | Where Pangolin keeps it                                                                                                                                                                                                                                                                                                                                                                                          | Helper                                                                                                                                                                                                                                                                                |
+| ----------------------------------------------------------------------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| Admin changes: users invited or removed, roles, API keys, IdPs, sites and clients created | `actionAuditLog`, already read by `pangolinLogs`. Written only by the Enterprise Edition (a no-op otherwise), only for actions within an organization, and only while it keeps action logs: `pangolin_logging.<org>` warns when it doesn't, the likely reason the table is empty on the host                                                                                                                     | already read: turn the setting on                                                                                                                                                                                                                                                     |
+| Failed dashboard sign-ins                                                                 | not in the database: Pangolin's own log, with `log_failed_attempts` on (off by default). Failed resource logins are in `accessAuditLog`                                                                                                                                                                                                                                                                          | no: needs a journal or container-log source                                                                                                                                                                                                                                           |
+| Devices waiting to sign in                                                                | `deviceWebAuthCodes`: device and application name, IP, city, creation, expiry, approving user. Deleted when the device fetches its session, seconds after approval                                                                                                                                                                                                                                               | yes, never `code`; a 10-second poll misses most                                                                                                                                                                                                                                       |
+| Clients and devices enrolled                                                              | `olms` (`dateCreated`, name, agent and version, user) and `clients` (no creation time; new IDs)                                                                                                                                                                                                                                                                                                                  | yes, never `secretHash` or `pubKey`                                                                                                                                                                                                                                                   |
+| Users created, made server admin, two-factor turned off, password changed                 | `user`: `dateCreated`, `serverAdmin`, `twoFactorEnabled`, `lastPasswordChange`                                                                                                                                                                                                                                                                                                                                   | yes, as a snapshot to diff; never `passwordHash` or `twoFactorSecret`                                                                                                                                                                                                                 |
+| Organization owners and roles                                                             | `userOrgs` (`isOwner`), `userOrgRoles`, `roles`                                                                                                                                                                                                                                                                                                                                                                  | yes, as a snapshot to diff                                                                                                                                                                                                                                                            |
+| API keys created, root keys especially                                                    | `apiKeys`: `name`, `dateCreated`, `isRoot`, `lastChars`                                                                                                                                                                                                                                                                                                                                                          | yes, never `apiKeyHash`                                                                                                                                                                                                                                                               |
+| Security keys registered                                                                  | `webauthnCredentials`: `name`, `dateCreated`, `lastUsed`                                                                                                                                                                                                                                                                                                                                                         | yes, never `publicKey`                                                                                                                                                                                                                                                                |
+| Sign-ins to resources, as sessions                                                        | `resourceSessions`: `resourceId`, `issuedAt`, `ip`, `userAgent`, `countryCode`, `asn`, and which method made it (`userSessionId`, `passwordId`, `pincodeId`, `whitelistId`, `accessTokenId` or their `policy*` forms). Not built: each one is also an `accessAuditLog` row, already read, whenever the organization keeps access logs, and an access token sent without a cookie makes a new session per request | yes: method as `user`, `password`, `pincode`, `email` or `token`, user joined through `session`, only rows with `isRequestToken` 0; never `id`, `userSessionId` or `requestSessionId`. Worth it only for organizations that keep no access log, with access tokens left out or capped |
+| SSO access to a resource revoked (Enterprise Edition)                                     | `resourceSessionReauth`: `userSessionId`, `resourceId`, `revokedAt`, written when an admin revokes a dashboard session's access to a resource, deleted with that session                                                                                                                                                                                                                                         | yes: resource, `revokedAt` and the user joined through `session`, never `userSessionId`                                                                                                                                                                                               |
+| Client approvals (Enterprise Edition)                                                     | `approvals`: auto-increment ID, `timestamp`, `decision`, client, user, `ip`                                                                                                                                                                                                                                                                                                                                      | yes, by row ID like the audit logs                                                                                                                                                                                                                                                    |
+| Site provisioning keys (Enterprise Edition)                                               | `siteProvisioningKeys`: `name`, `dateCreated`, `lastUsed`, `numUsed`, `validUntil`                                                                                                                                                                                                                                                                                                                               | yes, never the hash                                                                                                                                                                                                                                                                   |

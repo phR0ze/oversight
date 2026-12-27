@@ -55,9 +55,9 @@ without privileges; secrets and Pangolin's database are handed to it, see
 [Security](docs/design.md#security). On the host, members of the
 `oversight` group can run `oversight status`, `events`, `show <id>`, `stats` and `checks` directly.
 
-For Pangolin, point the `pangolinLogs`, `pangolinStatus` and `pangolinClients` sources' `dbPath` at
-Pangolin's SQLite database. Nothing needs setting up in Pangolin itself. The agent starts at the
-newest rows, so history from before it first ran isn't imported.
+For Pangolin, point the `pangolinLogs`, `pangolinStatus`, `pangolinClients` and `pangolinSessions`
+sources' `dbPath` at Pangolin's SQLite database. Nothing needs setting up in Pangolin itself. The
+agent starts at the newest rows, so history from before it first ran isn't imported.
 
 ## License
 

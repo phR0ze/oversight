@@ -28,6 +28,8 @@
 #         dbPath = "/var/lib/pangolin/config/db/db.sqlite"; }
 #       { type = "pangolinClients"; id = "pangolin-clients";
 #         dbPath = "/var/lib/pangolin/config/db/db.sqlite"; }
+#       { type = "pangolinSessions"; id = "pangolin-sessions";
+#         dbPath = "/var/lib/pangolin/config/db/db.sqlite"; }
 #     ];
 #   };
 # };

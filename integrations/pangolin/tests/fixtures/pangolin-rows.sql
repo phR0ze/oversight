@@ -1,5 +1,5 @@
 -- Synthetic audit-log rows for the stand-in database (see pangolin-schema.sql), one or two of each
--- kind, timestamped now. Not a recording: values are placeholders.
+-- kind, and a dashboard sign-in, timestamped now. Not a recording: values are placeholders.
 INSERT INTO accessAuditLog (timestamp, orgId, actorType, actor, actorId, resourceId, ip, location, type, action,
     userAgent)
 VALUES (strftime('%s', 'now'), 'org-1', 'user', 'alice', 'u1x9k2p8q7', 7, '198.51.100.7', 'US', 'login', 1,
@@ -17,3 +17,7 @@ VALUES (strftime('%s', 'now'), 'org-1', 0, 201, 7, '192.0.2.44', 'NL', 'scanner/
         'https://cloud.example.com/wp-login.php', 'https', 'cloud.example.com', '/wp-login.php', 'GET', 1),
        (strftime('%s', 'now'), 'org-1', 1, 100, 7, '198.51.100.7', 'US', 'Mozilla/5.0 (X11; Linux x86_64)',
         'https://cloud.example.com/index.php', 'https', 'cloud.example.com', '/index.php', 'GET', 1);
+INSERT INTO session (id, userId, expiresAt, issuedAt, deviceAuthUsed, ip, userAgent, countryCode, asn)
+VALUES ('fake-session-' || hex(randomblob(4)), 'u1x9k2p8q7', (unixepoch('now') + 2592000) * 1000,
+        CAST(unixepoch('subsec') * 1000 AS INTEGER), 0, '198.51.100.7', 'Mozilla/5.0 (X11; Linux x86_64)', 'US',
+        64496);

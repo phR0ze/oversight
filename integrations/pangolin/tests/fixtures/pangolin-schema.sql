@@ -25,6 +25,10 @@ CREATE TABLE IF NOT EXISTS orgs (orgId TEXT PRIMARY KEY, name TEXT, settingsLogR
     settingsLogRetentionDaysAccess INTEGER, settingsLogRetentionDaysAction INTEGER, sshCaPrivateKey TEXT);
 CREATE TABLE IF NOT EXISTS statusHistory (id INTEGER PRIMARY KEY AUTOINCREMENT, entityType TEXT,
     entityId INTEGER, orgId TEXT, status TEXT, timestamp INTEGER);
+-- `id` is the hash of the session's token in Pangolin; here only obviously fake placeholders
+CREATE TABLE IF NOT EXISTS session (id TEXT PRIMARY KEY, userId TEXT NOT NULL, expiresAt INTEGER NOT NULL,
+    issuedAt INTEGER, deviceAuthUsed INTEGER DEFAULT false NOT NULL, ip TEXT, userAgent TEXT, countryCode TEXT,
+    asn INTEGER);
 INSERT OR IGNORE INTO orgs VALUES ('org-1', 'Example', 7, 7, 7, 'not-a-key');
 INSERT OR IGNORE INTO resources VALUES (7, 'Cloud', 'cloud.example.com');
 INSERT OR IGNORE INTO siteResources VALUES (3, 'NAS share');

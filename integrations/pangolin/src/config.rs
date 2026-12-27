@@ -12,10 +12,11 @@ use serde::{Deserialize, Serialize};
 
 use crate::clients::PangolinClients;
 use crate::logs::PangolinLogs;
+use crate::sessions::PangolinSessions;
 use crate::status::PangolinStatus;
 use crate::webhook::PangolinWebhook;
 
-pub static SOURCE_TYPES: [SourceType; 4] = [
+pub static SOURCE_TYPES: [SourceType; 5] = [
     SourceType {
         name: "pangolinLogs",
         description: "Pangolin's audit logs, polled from Pangolin's database",
@@ -33,6 +34,12 @@ pub static SOURCE_TYPES: [SourceType; 4] = [
         description: "Pangolin client connections, polled from Pangolin's database",
         schema: clients_schema,
         parse: parse_clients,
+    },
+    SourceType {
+        name: "pangolinSessions",
+        description: "Sign-ins to Pangolin's dashboard and clients, polled from Pangolin's database",
+        schema: sessions_schema,
+        parse: parse_sessions,
     },
     SourceType {
         name: "pangolinWebhook",
@@ -141,6 +148,26 @@ pub struct PangolinClientsSource {
     pub interval_secs: u32,
 }
 
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct PangolinSessionsSource {
+    /// Unique source ID, used for checkpoints and in events' `source`
+    pub id: String,
+
+    /// Pangolin's SQLite database, opened read-only. Prefer `dbSocket`, which keeps the rest of
+    /// that database out of the agent's reach.
+    #[serde(default)]
+    pub db_path: Option<PathBuf>,
+
+    /// Socket of an `oversight helper pangolin-db` to query instead of `dbPath`
+    #[serde(default)]
+    pub db_socket: Option<PathBuf>,
+
+    /// Seconds between polls
+    #[serde(default = "default_fast_poll_secs")]
+    pub interval_secs: u32,
+}
+
 fn default_fast_poll_secs() -> u32 {
     10
 }
@@ -175,6 +202,12 @@ impl SourceSpec for PangolinClientsSource {
     }
 }
 
+impl SourceSpec for PangolinSessionsSource {
+    fn build(&self) -> anyhow::Result<Arc<dyn Source>> {
+        Ok(Arc::new(PangolinSessions::new(self.clone())))
+    }
+}
+
 impl SourceSpec for PangolinWebhookSource {
     fn listens(&self) -> Vec<SocketAddr> {
         vec![self.listen]
@@ -195,6 +228,10 @@ fn status_schema() -> schemars::Schema {
 
 fn clients_schema() -> schemars::Schema {
     schemars::schema_for!(PangolinClientsSource)
+}
+
+fn sessions_schema() -> schemars::Schema {
+    schemars::schema_for!(PangolinSessionsSource)
 }
 
 fn webhook_schema() -> schemars::Schema {
@@ -220,6 +257,14 @@ fn parse_status(entry: &SourceEntry) -> Parsed {
 
 fn parse_clients(entry: &SourceEntry) -> Parsed {
     let s: PangolinClientsSource = settings(entry)?;
+    let mut problems = Vec::new();
+    check_db(&mut problems, &s.id, &s.db_path, &s.db_socket, true);
+    check_interval(&mut problems, &s.id, s.interval_secs);
+    done(problems, s)
+}
+
+fn parse_sessions(entry: &SourceEntry) -> Parsed {
+    let s: PangolinSessionsSource = settings(entry)?;
     let mut problems = Vec::new();
     check_db(&mut problems, &s.id, &s.db_path, &s.db_socket, true);
     check_interval(&mut problems, &s.id, s.interval_secs);
@@ -286,6 +331,8 @@ mod tests {
         assert!(format!("{logs:?}").contains("interval_secs: 10, max_denied_per_hour: 1000"), "{logs:?}");
         let clients = parse(json!({ "type": "pangolinClients", "id": "c", "dbPath": "/db" })).unwrap();
         assert!(format!("{clients:?}").contains("interval_secs: 30"), "{clients:?}");
+        let sessions = parse(json!({ "type": "pangolinSessions", "id": "s", "dbSocket": "/run/db/socket" })).unwrap();
+        assert!(format!("{sessions:?}").contains("interval_secs: 10"), "{sessions:?}");
         let webhook = parse(json!({ "type": "pangolinWebhook", "id": "w", "listen": "192.168.10.1:9872",
             "tokenFile": "/run/secrets/token" }))
         .unwrap();
