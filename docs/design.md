@@ -3,8 +3,8 @@
 Oversight collects health and security events from a small fleet of self-hosted Linux machines,
 stores them, and serves them to a command line client and (later) a mobile and desktop app.
 
-Status: **in development**. M0 to M2.3 are done and M2.4 is built (see
-[v1 milestones](#v1-milestones)); later parts of this document are still plans.
+Status: **in development**. M0 to M2.4 are done (see [v1 milestones](#v1-milestones)); later parts
+of this document are still plans.
 
 > All hostnames, domains and addresses in this document are placeholders (`example.com`,
 > `192.168.x.x`, `vps-a`, `vps-b`, `homelab`). Never commit real ones, see [Privacy](#privacy).
@@ -388,7 +388,7 @@ One `oversight` binary runs both the agent and the client.
 
 ```
 oversight agent --config <file>                       # the daemon, run by systemd (role is in the config)
-oversight status                                      # overview: checks, last day by severity, recent warnings
+oversight status                                      # overview: checks, last day by severity, worst events
 oversight events --since 24h --host vps-a --category auth --severity warn
 oversight events --ip 192.0.2.7 -q wp-login           # more filters and full-text search
 oversight events --page <cursor>                      # the next page, as printed after a full one
@@ -412,9 +412,10 @@ oversight config validate <file>                      # used by the Nix build
 - **Readable at a glance**: tables leave out zero counts, columns empty in every row, and the host
   column while every row has the same host (it comes back once a second host appears, in a live
   tail too). Times are local and to the minute (`Dec 26 01:01`), with the year only when it isn't
-  this one. `status` shortens the identity pin (`oversight identity` prints it in full). Event IDs
-  stay in full: UUIDv7s from the same millisecond share a long prefix, so a short one could be
-  ambiguous for `show <prefix>`.
+  this one. `status` lists the last day's crits before its warnings, so the warnings that come with
+  an outage don't push out its cause, and shortens the identity pin (`oversight identity` prints it
+  in full). Event IDs stay in full: UUIDv7s from the same millisecond share a long prefix, so a
+  short one could be ambiguous for `show <prefix>`.
 - **Colour**: severity (crit bold red, warn yellow, notice cyan, debug dim), check status (ok
   green, warn yellow, crit bold red, unknown dim), failed outcomes red, section labels bold, times
   and IDs dim. `--color auto|always|never` (any command); `auto`, the default, colours only when
@@ -765,8 +766,9 @@ runs on the Pangolin VPS itself, alongside the existing receiver (see
 - the done-when checks of M1, M2 and M2.1 pass on the VPS too, which closes those milestones.
 
 ### M2.4: Pangolin sign-ins
-**Status: built** (v0.9.0), tested locally and in a NixOS VM. Done once verified on the Pangolin
-VPS.
+**Status: done** (v0.9.0), verified on the Pangolin VPS on 0.11.0 (2026-12-26): a dashboard sign-in
+showed as `login`, a CLI sign-in as `login` and `device.approve` from the browser and `login` from
+the client, each once and within 10 s.
 
 Pangolin records no audit row when someone signs in to Pangolin itself, so a CLI sign-in showed only
 as the later `client.connect`.

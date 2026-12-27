@@ -58,7 +58,8 @@ pub struct Status {
     pub checks: Vec<HostChecks>,
     /// Counts by severity over the last 24 hours
     pub last_day: Stats,
-    /// The latest events at `warn` or above in the last 24 hours
+    /// The most serious events at `warn` or above in the last 24 hours: crits first, so the
+    /// warnings that come with an outage don't push out its cause, newest first within each
     pub recent: Vec<Event>,
 }
 
@@ -110,7 +111,7 @@ impl LocalClient {
         self.get("/v1/manifest").await
     }
 
-    /// Health, checks, the last day's counts by severity and the latest serious events
+    /// Health, checks, the last day's counts by severity and the most serious events
     pub async fn status(&self) -> Result<Status> {
         let since = Utc::now() - Duration::hours(24);
         let stats = StatsQuery {
@@ -118,14 +119,23 @@ impl LocalClient {
             group_by: Some("severity".into()),
             bucket: Some(Bucket::Minute),
         };
-        let recent = EventQuery {
-            filter: EventFilter { since: Some(since), severity: Some(Self::STATUS_SEVERITY), ..Default::default() },
+        let latest = |severity| EventQuery {
+            filter: EventFilter { since: Some(since), severity: Some(severity), ..Default::default() },
             limit: Some(Self::STATUS_RECENT),
             ..Default::default()
         };
-        let (health, checks, last_day, recent) =
-            tokio::try_join!(self.health(), self.checks(), self.stats(&stats), self.events(&recent))?;
-        Ok(Status { health, checks, last_day, recent: recent.events })
+        let (crits, recent) = (latest(Severity::Crit), latest(Self::STATUS_SEVERITY));
+        let (health, checks, last_day, crits, recent) = tokio::try_join!(
+            self.health(),
+            self.checks(),
+            self.stats(&stats),
+            self.events(&crits),
+            self.events(&recent)
+        )?;
+        let mut serious = crits.events;
+        serious.extend(recent.events.into_iter().filter(|e| e.severity < Severity::Crit));
+        serious.truncate(Self::STATUS_RECENT as usize);
+        Ok(Status { health, checks, last_day, recent: serious })
     }
 
     /// Open the live stream. It ends when the agent stops; reconnect with

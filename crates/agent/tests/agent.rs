@@ -262,6 +262,42 @@ async fn sources_add_their_own_checks() {
 }
 
 #[tokio::test]
+async fn status_lists_crits_before_the_warnings_that_follow() {
+    let dir = tempfile::tempdir().unwrap();
+    pangolin(dir.path(), "");
+    let mut json = serde_json::to_value(&config(dir.path()).agent).unwrap();
+    json["sources"][0] = serde_json::json!({
+        "type": "pangolinStatus", "id": "pangolin", "dbPath": dir.path().join("pangolin.sqlite"), "intervalSecs": 1
+    });
+    let config = Config::from_json(&json.to_string()).unwrap();
+    let client = LocalClient::new(&config.agent.socket);
+    let shutdown = CancellationToken::new();
+    let task = tokio::spawn(oversight_agent::run(config, shutdown.clone()));
+    wait_for_socket(&client).await;
+    wait_for_check(&client, "source.pangolin", CheckStatus::Ok).await;
+
+    // A site goes down, and everything behind it a moment later
+    pangolin(
+        dir.path(),
+        "INSERT INTO statusHistory (entityType, entityId, orgId, status, timestamp) VALUES
+             ('site', 42, 'org-1', 'offline', unixepoch('now') - 60);
+         WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < 8)
+             INSERT INTO resources (resourceId, name) SELECT 100 + i, 'app-' || i FROM n;
+         WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < 8)
+             INSERT INTO statusHistory (entityType, entityId, orgId, status, timestamp)
+             SELECT 'resource', 100 + i, 'org-1', 'unhealthy', unixepoch('now') - 50 + i FROM n;",
+    );
+    wait_for_events(&client, 9).await;
+
+    let recent = client.status().await.unwrap().recent;
+    let names: Vec<_> = recent.iter().map(|e| e.target.as_ref().unwrap().name.as_deref().unwrap()).collect();
+    assert_eq!(names, ["homelab", "app-8", "app-7", "app-6", "app-5"]);
+    assert_eq!(recent[0].severity, Severity::Crit);
+    shutdown.cancel();
+    task.await.unwrap().unwrap();
+}
+
+#[tokio::test]
 async fn database_to_cli_round_trip() {
     let agent = Agent::start().await;
     let client = &agent.client;

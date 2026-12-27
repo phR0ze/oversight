@@ -66,7 +66,7 @@ enum Command {
         config: PathBuf,
     },
 
-    /// Overview: checks, the last day's events by severity and recent warnings
+    /// Overview: checks, the last day's events by severity and the most serious ones
     Status {
         #[command(flatten)]
         out: Output,
