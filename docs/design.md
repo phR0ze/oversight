@@ -409,7 +409,19 @@ oversight config validate <file>                      # used by the Nix build
   invisible formatting characters are always escaped, in text and JSON (except `show --raw` into a
   file or pipe). Formatting is
   separate from `oversight-client`, so a terminal dashboard can be added later on the same client.
-- **v1 is plain output.** A `tui` dashboard is deferred.
+- **Readable at a glance**: tables leave out zero counts, columns empty in every row, and the host
+  column while every row has the same host (it comes back once a second host appears, in a live
+  tail too). Times are local and to the minute (`Dec 26 01:01`), with the year only when it isn't
+  this one. `status` shortens the identity pin (`oversight identity` prints it in full). Event IDs
+  stay in full: UUIDv7s from the same millisecond share a long prefix, so a short one could be
+  ambiguous for `show <prefix>`.
+- **Colour**: severity (crit bold red, warn yellow, notice cyan, debug dim), check status (ok
+  green, warn yellow, crit bold red, unknown dim), failed outcomes red, section labels bold, times
+  and IDs dim. `--color auto|always|never` (any command); `auto`, the default, colours only when
+  stdout is a terminal and neither `NO_COLOR` nor `TERM=dumb` is set. Text is escaped before it's
+  styled, so only our own SGR codes reach the terminal, and column widths are measured on the
+  unstyled text. `--json` and `show --raw` are never coloured.
+- **v1 prints and exits** (or tails). A full-screen `tui` dashboard is deferred.
 
 ## Alert delivery
 

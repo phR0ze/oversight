@@ -7,7 +7,7 @@ use std::time::Duration;
 
 use anyhow::Context;
 use chrono::{DateTime, Utc};
-use clap::{Args, Parser, Subcommand};
+use clap::{Args, Parser, Subcommand, ValueEnum};
 use oversight_client::{ClientError, DEFAULT_SOCKET, LocalClient};
 use oversight_core::api::{Bucket, CheckStatus, Dimension, EventFilter, EventQuery, StatsQuery, StreamQuery};
 use oversight_core::event::{Event, Outcome, Severity};
@@ -21,8 +21,40 @@ mod time;
 #[derive(Parser)]
 #[command(name = "oversight", version, about = "Fleet health and security monitoring")]
 struct Cli {
+    /// When to colour the output: auto (on a terminal, unless NO_COLOR is set or TERM is dumb)
+    #[arg(long, global = true, value_enum, default_value_t = ColorWhen::Auto, value_name = "WHEN")]
+    color: ColorWhen,
+
     #[command(subcommand)]
     command: Command,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, ValueEnum)]
+enum ColorWhen {
+    Auto,
+    Always,
+    Never,
+}
+
+impl std::fmt::Display for ColorWhen {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.to_possible_value().expect("no skipped values").get_name())
+    }
+}
+
+/// Whether to colour: only on a terminal for `auto`, and not with `NO_COLOR` set (to anything but
+/// an empty string) or `TERM=dumb`
+fn use_color(
+    when: ColorWhen,
+    terminal: bool,
+    no_color: Option<&std::ffi::OsStr>,
+    term: Option<&std::ffi::OsStr>,
+) -> bool {
+    match when {
+        ColorWhen::Always => true,
+        ColorWhen::Never => false,
+        ColorWhen::Auto => terminal && no_color.is_none_or(|v| v.is_empty()) && term.is_none_or(|t| t != "dumb"),
+    }
 }
 
 #[derive(Subcommand)]
@@ -259,6 +291,14 @@ async fn main() -> ExitCode {
 }
 
 async fn run(cli: Cli) -> anyhow::Result<ExitCode> {
+    use std::io::IsTerminal;
+    let color = use_color(
+        cli.color,
+        std::io::stdout().is_terminal(),
+        std::env::var_os("NO_COLOR").as_deref(),
+        std::env::var_os("TERM").as_deref(),
+    );
+    let paint = output::Paint::new(color);
     match cli.command {
         Command::Agent { config } => {
             logging::init();
@@ -283,10 +323,10 @@ async fn run(cli: Cli) -> anyhow::Result<ExitCode> {
             if out.json {
                 println!("{}", output::json_pretty(&status)?);
             } else {
-                print!("{}", output::status(&status));
+                print!("{}", output::status(&status, &paint));
             }
         }
-        Command::Events(args) if args.follow => follow(args).await?,
+        Command::Events(args) if args.follow => follow(args, paint).await?,
         Command::Events(args) => {
             let query = EventQuery {
                 filter: EventFilter { ip: args.ip, actor: args.actor, target: args.target, ..args.filters.filter() },
@@ -298,7 +338,7 @@ async fn run(cli: Cli) -> anyhow::Result<ExitCode> {
             if args.out.json {
                 print_json_lines(&page.events)?;
             } else {
-                print!("{}", output::events_table(&page.events));
+                print!("{}", output::events_table(&page.events, &paint));
             }
             if let Some(cursor) = page.next_cursor {
                 eprintln!("more events: add --page {}", output::printable(&cursor));
@@ -328,7 +368,7 @@ async fn run(cli: Cli) -> anyhow::Result<ExitCode> {
             if args.out.json {
                 println!("{}", output::json_pretty(&stats)?);
             } else {
-                print!("{}", output::stats(&stats));
+                print!("{}", output::stats(&stats, &paint));
             }
         }
         Command::Checks { failing, out } => {
@@ -341,7 +381,7 @@ async fn run(cli: Cli) -> anyhow::Result<ExitCode> {
             if out.json {
                 println!("{}", output::json_pretty(&hosts)?);
             } else {
-                print!("{}", output::checks(&hosts));
+                print!("{}", output::checks(&hosts, &paint));
             }
         }
         Command::Identity { key: Some(path), out } => {
@@ -389,15 +429,16 @@ fn helpers_help() -> String {
 
 /// `events -f`: the latest few events, oldest first, then new ones as they're committed. Reconnects
 /// after the agent restarts, resuming after the last event seen, so nothing is skipped.
-async fn follow(args: EventsArgs) -> anyhow::Result<()> {
+async fn follow(args: EventsArgs, paint: output::Paint) -> anyhow::Result<()> {
     const MAX_RETRY: Duration = Duration::from_secs(30);
     let client = args.out.client();
     let filter = EventFilter { ip: args.ip, actor: args.actor, target: args.target, ..args.filters.filter() };
-    let print = |e: &Event| -> anyhow::Result<()> {
+    let mut lines = output::EventLines::new(paint);
+    let mut print = |e: &Event| -> anyhow::Result<()> {
         if args.out.json {
             println!("{}", output::json_line(e)?);
         } else {
-            println!("{}", output::event_line(e));
+            println!("{}", lines.line(e));
         }
         Ok(())
     };
@@ -466,4 +507,33 @@ async fn stop_on_signal(shutdown: CancellationToken) {
     }
     tracing::info!("shutting down");
     shutdown.cancel();
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::ffi::OsStr;
+
+    #[test]
+    fn colour_only_on_a_terminal_that_wants_it() {
+        let auto = |terminal, no_color: Option<&str>, term: Option<&str>| {
+            use_color(ColorWhen::Auto, terminal, no_color.map(OsStr::new), term.map(OsStr::new))
+        };
+        assert!(auto(true, None, Some("xterm-256color")));
+        assert!(auto(true, Some(""), None), "an empty NO_COLOR doesn't count");
+        assert!(!auto(false, None, Some("xterm-256color")), "not into a file or pipe");
+        assert!(!auto(true, Some("1"), Some("xterm-256color")));
+        assert!(!auto(true, None, Some("dumb")));
+        assert!(use_color(ColorWhen::Always, false, Some(OsStr::new("1")), Some(OsStr::new("dumb"))));
+        assert!(!use_color(ColorWhen::Never, true, None, None));
+    }
+
+    #[test]
+    fn color_flag_goes_anywhere() {
+        let cli = Cli::try_parse_from(["oversight", "status", "--color", "never"]).unwrap();
+        assert!(cli.color == ColorWhen::Never);
+        let cli = Cli::try_parse_from(["oversight", "--color=always", "events", "-f"]).unwrap();
+        assert!(cli.color == ColorWhen::Always);
+        assert!(Cli::try_parse_from(["oversight", "status", "--color", "sometimes"]).is_err());
+    }
 }
