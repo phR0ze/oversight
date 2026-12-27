@@ -198,6 +198,11 @@ in
       # Not in the boot path's way: sources retry on their own, so the agent needs no network to
       # start
       serviceConfig = sandbox // {
+        # Started once clients can connect to its socket
+        Type = "notify";
+        NotifyAccess = "main";
+        # Upgrading a large database to a new schema comes first
+        TimeoutStartSec = "15min";
         ExecStart = "${cfg.package}/bin/oversight agent --config ${configFile}";
         Restart = "always";
         RestartSec = "5s";

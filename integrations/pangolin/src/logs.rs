@@ -8,6 +8,7 @@
 //! - **First run.** Without a checkpoint, every table starts at its newest row, like a new event
 //!   streaming destination: history isn't imported.
 //! - **A table whose IDs went backwards** (Pangolin's database replaced) restarts at its newest row.
+//!   One that Pangolin's retention emptied goes on from where it was: its IDs do too.
 //! - **Log settings.** Pangolin writes no rows for a log whose retention an organization leaves at 0,
 //!   the default for all but request logs, so an empty table can mean the log is off. A
 //!   `pangolin_logging.<org>` check per organization warns about that.
@@ -25,7 +26,8 @@ use oversight_store::WriteBatch;
 use serde::{Deserialize, Serialize};
 
 use super::audit::{self, LogRow, Positions};
-use super::db::{DbError, LogRetention, PangolinDb, Table};
+use super::db::{LogRetention, PangolinDb, Table};
+use super::reads::Reads;
 use oversight_integration::{BoxFuture, LiveChecks, Source, SourceContext};
 
 /// Rows read from one table at a time. Pangolin's event streaming sends batches of 250.
@@ -83,10 +85,8 @@ impl Source for PangolinLogs {
                 source: &self,
                 ctx: &ctx,
                 db: &db,
-                missing_logged: false,
-                failing: Default::default(),
+                reads: Reads::new(&id, ctx.health.clone()),
                 orgs: BTreeSet::new(),
-                settings_failing: None,
             };
             let mut settings_read: Option<Instant> = None;
             let mut interval = tokio::time::interval(Duration::from_secs(self.config.interval_secs.into()));
@@ -97,8 +97,8 @@ impl Source for PangolinLogs {
                     _ = interval.tick() => {}
                 }
                 if settings_read.is_none_or(|t| t.elapsed() >= SETTINGS_EVERY) {
-                    poller.settings().await;
-                    settings_read = Some(Instant::now());
+                    // Tried again at the next poll if it failed
+                    settings_read = poller.settings().await.then(Instant::now);
                 }
                 for table in Table::LOGS {
                     if ctx.shutdown.is_cancelled() {
@@ -115,34 +115,17 @@ struct Poller<'a> {
     source: &'a PangolinLogs,
     ctx: &'a SourceContext,
     db: &'a PangolinDb,
-    missing_logged: bool,
-    /// Tables whose last read failed, so a lasting failure is logged once
-    failing: BTreeMap<Table, String>,
+    reads: Reads,
     /// Organizations with a logging check
     orgs: BTreeSet<String>,
-    settings_failing: Option<String>,
 }
 
 impl Poller<'_> {
     /// Update each organization's logging check, dropping those of organizations that are gone.
-    /// The checks stay as they are while the settings can't be read.
-    async fn settings(&mut self) {
-        let id = &self.source.config.id;
-        let orgs = match self.db.log_retention().await {
-            Ok(orgs) => {
-                if self.settings_failing.take().is_some() {
-                    tracing::info!(source = %id, "reading Pangolin's log settings works again");
-                }
-                orgs
-            }
-            Err(DbError::Missing) => return,
-            Err(DbError::Failed(e)) => {
-                if self.settings_failing.as_ref() != Some(&e) {
-                    tracing::warn!(source = %id, "reading Pangolin's log settings failed: {e}");
-                    self.settings_failing = Some(e);
-                }
-                return;
-            }
+    /// The checks stay as they are while the settings can't be read, which returns `false`.
+    async fn settings(&mut self) -> bool {
+        let Some(orgs) = self.reads.note("Pangolin's log settings", self.db.log_retention().await) else {
+            return false;
         };
         let seen: BTreeSet<String> = orgs.iter().map(|o| o.org_id.clone()).collect();
         for gone in self.orgs.difference(&seen) {
@@ -152,38 +135,19 @@ impl Poller<'_> {
             set_logging_check(&self.ctx.checks, org);
         }
         self.orgs = seen;
+        true
     }
 
     /// Read and store everything new in `table`. Only a failed write is an error: the database
-    /// being unreadable is logged and retried at the next poll.
+    /// being unreadable is reported (see [`Reads`]) and retried at the next poll.
     async fn table(&mut self, table: Table, progress: &mut Progress) -> anyhow::Result<()> {
         let id = &self.source.config.id;
         let log_type = table.log_type();
         loop {
             let after = progress.tables.get(log_type).copied();
-            let rows = match self.db.rows(table, after.unwrap_or(0), if after.is_some() { BATCH } else { 0 }).await {
-                Ok(rows) => {
-                    self.missing_logged = false;
-                    if self.failing.remove(&table).is_some() {
-                        tracing::info!(source = %id, "reading {log_type} logs works again");
-                    }
-                    rows
-                }
-                Err(DbError::Missing) => {
-                    if !self.missing_logged {
-                        tracing::info!(source = %id, "Pangolin's database doesn't exist yet");
-                        self.missing_logged = true;
-                    }
-                    return Ok(());
-                }
-                Err(DbError::Failed(e)) => {
-                    // Pangolin stopped, or an upgrade changed its schema: keep trying, loudly once
-                    if self.failing.get(&table) != Some(&e) {
-                        tracing::warn!(source = %id, "reading {log_type} logs failed: {e}");
-                        self.failing.insert(table, e);
-                    }
-                    return Ok(());
-                }
+            let read = self.db.rows(table, after.unwrap_or(0), if after.is_some() { BATCH } else { 0 }).await;
+            let Some(rows) = self.reads.note(&format!("{log_type} logs"), read) else {
+                return Ok(());
             };
 
             let newest = rows.max_id.unwrap_or(0);
@@ -309,10 +273,8 @@ mod tests {
             source: &source,
             ctx: &ctx,
             db: &db,
-            missing_logged: false,
-            failing: Default::default(),
+            reads: Reads::new("pangolin", ctx.health.clone()),
             orgs: BTreeSet::new(),
-            settings_failing: None,
         };
         let check = |id: &str| ctx.checks.checks().into_iter().find(|c| c.id == id);
 
@@ -457,6 +419,78 @@ mod tests {
         let own = Progress { tables: BTreeMap::from([("action".into(), 5)]), denied: BTreeMap::new() };
         assert_eq!(Progress::parse(&serde_json::to_string(&own).unwrap()).unwrap(), own);
         assert!(Progress::parse("nope").is_none());
+    }
+
+    #[tokio::test]
+    async fn goes_on_after_retention_emptied_a_table() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("db.sqlite");
+        let pangolin = testdb::create(&path);
+        for _ in 0..3 {
+            access(&pangolin, true);
+        }
+        let store = Store::open(dir.path().join("events.db")).unwrap();
+        let ctx = SourceContext::new("vps-a", store.clone(), CancellationToken::new());
+        let source = PangolinLogs::new(config(&path));
+        let db = PangolinDb::File(path);
+        let mut poller = Poller {
+            source: &source,
+            ctx: &ctx,
+            db: &db,
+            reads: Reads::new("pangolin", ctx.health.clone()),
+            orgs: BTreeSet::new(),
+        };
+        let mut progress = Progress::default();
+        poller.table(Table::AccessLog, &mut progress).await.unwrap();
+        pangolin.execute("DELETE FROM accessAuditLog", []).unwrap();
+        poller.table(Table::AccessLog, &mut progress).await.unwrap();
+        assert_eq!(progress.tables["access"], 3, "the position stays");
+
+        access(&pangolin, false);
+        poller.table(Table::AccessLog, &mut progress).await.unwrap();
+        assert_eq!(progress.tables["access"], 4);
+        assert_eq!(events(&store, "access").await.len(), 1);
+    }
+
+    #[tokio::test]
+    async fn login_session_ids_are_never_stored() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("db.sqlite");
+        let pangolin = testdb::create(&path);
+        let store = Store::open(dir.path().join("events.db")).unwrap();
+        let ctx = SourceContext::new("vps-a", store.clone(), CancellationToken::new());
+        let source = PangolinLogs::new(config(&path));
+        let db = PangolinDb::File(path);
+        let mut poller = Poller {
+            source: &source,
+            ctx: &ctx,
+            db: &db,
+            reads: Reads::new("pangolin", ctx.health.clone()),
+            orgs: BTreeSet::new(),
+        };
+        let mut progress = Progress::default();
+        for table in [Table::AccessLog, Table::ConnectionLog] {
+            poller.table(table, &mut progress).await.unwrap();
+        }
+        pangolin
+            .execute_batch(
+                r#"INSERT INTO accessAuditLog (timestamp, orgId, type, action, metadata)
+                   VALUES (1790000000, 'org-1', 'accessToken', 1, '{"resourceSessionId":"fake-login-session"}');
+                   INSERT INTO connectionAuditLog (sessionId, orgId, startedAt) VALUES ('tunnel-1', 'org-1', 1790000000);"#,
+            )
+            .unwrap();
+        for table in [Table::AccessLog, Table::ConnectionLog] {
+            poller.table(table, &mut progress).await.unwrap();
+        }
+        let access = &events(&store, "access").await[0];
+        assert_eq!(access.attrs["metadata"]["resourceSessionId"], oversight_integration::redact::REDACTED);
+        let oversight_store::Lookup::Found(detail) = store.event(&access.id.to_string()).await.unwrap() else {
+            panic!("the event is stored");
+        };
+        let payload = detail.raw.expect("a stored payload").body;
+        assert!(payload.contains("resourceSessionId") && !payload.contains("fake-login-session"), "{payload}");
+        // Newt's name for a connection through its tunnel, which logs nobody in
+        assert_eq!(events(&store, "connection").await[0].attrs["session_id"], "tunnel-1");
     }
 
     #[tokio::test]

@@ -28,6 +28,7 @@ use serde_json::{Map, Value};
 
 use crate::config::PangolinSessionsSource;
 use crate::db::{DbError, MAX_ROWS, PangolinDb, Session};
+use crate::reads::Reads;
 
 /// How far before the newest session each poll reads again. Pangolin lets a session approve a
 /// device only while it is at most 5 minutes old.
@@ -92,7 +93,7 @@ impl Source for PangolinSessions {
                 }),
                 None => None,
             };
-            let mut failing: Option<String> = None;
+            let mut reads = Reads::new(&id, ctx.health.clone());
             let mut interval = tokio::time::interval(Duration::from_secs(self.config.interval_secs.into()));
             interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
 
@@ -101,27 +102,12 @@ impl Source for PangolinSessions {
                     _ = ctx.shutdown.cancelled() => return Ok(()),
                     _ = interval.tick() => {}
                 }
-                match poll(&ctx, &id, &db, &mut progress).await {
-                    Ok(()) => {
-                        if failing.take().is_some() {
-                            tracing::info!(source = %id, "reading Pangolin's sessions works again");
-                        }
-                    }
+                let result = match poll(&ctx, &id, &db, &mut progress).await {
+                    Ok(()) => Ok(()),
+                    Err(PollError::Db(e)) => Err(e),
                     Err(PollError::Store(e)) => return Err(e),
-                    Err(PollError::Db(DbError::Missing)) => {
-                        if failing.as_deref() != Some("missing") {
-                            tracing::info!(source = %id, "Pangolin's database doesn't exist yet");
-                            failing = Some("missing".into());
-                        }
-                    }
-                    Err(PollError::Db(DbError::Failed(e))) => {
-                        // Pangolin stopped, or an upgrade changed its schema: keep trying, loudly once
-                        if failing.as_ref() != Some(&e) {
-                            tracing::warn!(source = %id, "reading Pangolin's sessions failed: {e}");
-                            failing = Some(e);
-                        }
-                    }
-                }
+                };
+                reads.note("Pangolin's sessions", result);
             }
         })
     }

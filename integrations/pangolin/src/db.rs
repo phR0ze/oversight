@@ -8,7 +8,9 @@
 //! - **names**: the names of given resources, sites, health checks, clients and users
 //! - **online**: the clients connected right now
 //! - **rows**: the rows of one of a fixed set of log tables after a given row ID, and the newest ID
-//! - **latest status**: the latest status of each site, resource and health check that still exists
+//!   given out, also when that row was deleted since
+//! - **latest status**: the latest status of each site, resource and health check that still exists,
+//!   and since when it has had it
 //! - **log retention**: each organization's retention setting for the audit logs that are read
 //! - **sessions**: sign-ins to Pangolin issued since a given time, without the session's ID or
 //!   expiry
@@ -170,7 +172,8 @@ impl Table {
 pub struct Rows {
     /// Oldest first
     pub rows: Vec<Map<String, Value>>,
-    /// The newest row ID in the table, `None` while it's empty
+    /// The newest row ID the table has given out. Pangolin deletes old rows, so that row may be
+    /// gone; it only goes back when the database was replaced. `None` before the first row.
     pub max_id: Option<i64>,
 }
 
@@ -185,6 +188,10 @@ pub struct Status {
     pub status: String,
     /// Unix seconds
     pub timestamp: i64,
+    /// When it got this status, in Unix seconds: the first of its latest rows that all repeat it.
+    /// `None` from a helper older than 0.10.1.
+    #[serde(default)]
+    pub since: Option<i64>,
     pub name: Option<String>,
     /// For a health check, whether it's turned on; `None` for other entities
     #[serde(default)]
@@ -470,7 +477,7 @@ fn names(conn: &Connection, ids: &Ids) -> Names {
 fn rows(conn: &Connection, table: Table, after: i64, limit: u32) -> rusqlite::Result<Rows> {
     // The table name comes from the fixed set above, never from the request
     let name = table.sql_name();
-    let max_id = conn.query_row(&format!(r#"SELECT MAX(id) FROM "{name}""#), [], |r| r.get(0))?;
+    let max_id = newest_id(conn, name)?;
     let mut stmt = conn.prepare(&format!(r#"SELECT * FROM "{name}" WHERE id > ?1 ORDER BY id LIMIT ?2"#))?;
     let columns: Vec<String> = stmt.column_names().map(str::to_owned).collect();
     let mut found = stmt.query(rusqlite::params![after, limit.min(MAX_ROWS)])?;
@@ -488,6 +495,22 @@ fn rows(conn: &Connection, table: Table, after: i64, limit: u32) -> rusqlite::Re
         rows.push(row);
     }
     Ok(Rows { rows, max_id })
+}
+
+/// The newest row ID `table` has given out. Its IDs are `AUTOINCREMENT`, so SQLite remembers that in
+/// `sqlite_sequence` even once the row is deleted; without an entry there it's the newest row's.
+fn newest_id(conn: &Connection, table: &str) -> rusqlite::Result<Option<i64>> {
+    // SQLite creates it along with the first such table
+    let tracked = conn.prepare("SELECT 1 FROM sqlite_schema WHERE name = 'sqlite_sequence'")?.exists([])?;
+    let sequence = if tracked {
+        conn.query_row("SELECT seq FROM sqlite_sequence WHERE name = ?1", [table], |r| r.get(0)).optional()?.flatten()
+    } else {
+        None
+    };
+    match sequence {
+        Some(id) => Ok(Some(id)),
+        None => conn.query_row(&format!(r#"SELECT MAX(id) FROM "{table}""#), [], |r| r.get(0)),
+    }
 }
 
 /// A column value as JSON. Pangolin keeps booleans as 0 and 1 and JSON documents as text, as its
@@ -571,10 +594,18 @@ fn sessions(conn: &Connection, since: i64, limit: u32) -> rusqlite::Result<Sessi
 
 fn latest_status(conn: &Connection) -> rusqlite::Result<Vec<Status>> {
     let mut stmt = conn.prepare(
-        r#"SELECT s.id, s.entityType, s.entityId, s.orgId, s.status, s.timestamp, COALESCE(si.name, r.name, h.name),
-                  h.hcEnabled
-           FROM statusHistory s
-           JOIN (SELECT MAX(id) AS id FROM statusHistory GROUP BY entityType, entityId) l ON l.id = s.id
+        r#"WITH history AS (
+             SELECT id, entityType, entityId, status,
+                    LAG(status) OVER (PARTITION BY entityType, entityId ORDER BY id) AS previous
+             FROM statusHistory),
+           latest AS (
+             SELECT MAX(id) AS id, MAX(id) FILTER (WHERE status IS NOT previous) AS first
+             FROM history GROUP BY entityType, entityId)
+           SELECT s.id, s.entityType, s.entityId, s.orgId, s.status, s.timestamp, COALESCE(si.name, r.name, h.name),
+                  h.hcEnabled, f.timestamp
+           FROM latest l
+           JOIN statusHistory s ON s.id = l.id
+           JOIN statusHistory f ON f.id = l.first
            LEFT JOIN sites si ON s.entityType = 'site' AND si.siteId = s.entityId
            LEFT JOIN resources r ON s.entityType = 'resource' AND r.resourceId = s.entityId
            LEFT JOIN targetHealthCheck h
@@ -592,6 +623,7 @@ fn latest_status(conn: &Connection) -> rusqlite::Result<Vec<Status>> {
             timestamp: r.get(5)?,
             name: r.get(6)?,
             enabled: r.get(7)?,
+            since: r.get(8)?,
         })
     })?
     .collect()
@@ -721,6 +753,67 @@ mod tests {
         let agent = rows.rows[0]["userAgent"].as_str().unwrap();
         assert!(agent.len() < MAX_TEXT + 16 && agent.ends_with("[cut]"));
         assert!(rows.rows.len() < 40 && rows.rows.len() * MAX_TEXT >= ROWS_BUDGET, "{}", rows.rows.len());
+    }
+
+    #[tokio::test]
+    async fn newest_id_outlives_its_row() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("db.sqlite");
+        let pangolin = testdb::create(&path);
+        let db = PangolinDb::File(path);
+        for (table, insert) in [
+            (Table::ActionLog, "INSERT INTO actionAuditLog (orgId) VALUES ('org-1'), ('org-1'), ('org-1')"),
+            (Table::StatusHistory, "INSERT INTO statusHistory (entityId) VALUES (1), (2), (3)"),
+        ] {
+            pangolin.execute(insert, []).unwrap();
+            pangolin.execute(&format!("DELETE FROM {}", table.sql_name()), []).unwrap();
+            let rows = db.rows(table, 0, 10).await.unwrap();
+            assert_eq!((rows.rows.len(), rows.max_id), (0, Some(3)), "emptied by retention");
+            // A replaced database starts over
+            pangolin.execute("DELETE FROM sqlite_sequence WHERE name = ?1", [table.sql_name()]).unwrap();
+            assert_eq!(db.rows(table, 0, 10).await.unwrap().max_id, None);
+            pangolin.execute(insert, []).unwrap();
+            pangolin.execute("DELETE FROM sqlite_sequence WHERE name = ?1", [table.sql_name()]).unwrap();
+            assert_eq!(db.rows(table, 0, 10).await.unwrap().max_id, Some(3), "from the rows themselves");
+        }
+    }
+
+    #[tokio::test]
+    async fn newest_id_without_a_sequence_table() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("db.sqlite");
+        let plain = Connection::open(&path).unwrap();
+        plain
+            .execute_batch("CREATE TABLE statusHistory (id INTEGER PRIMARY KEY); INSERT INTO statusHistory VALUES (7)")
+            .unwrap();
+        assert_eq!(PangolinDb::File(path).rows(Table::StatusHistory, 0, 0).await.unwrap().max_id, Some(7));
+    }
+
+    #[tokio::test]
+    async fn latest_status_dates_from_the_first_row_that_repeats_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("db.sqlite");
+        let pangolin = testdb::create(&path);
+        pangolin
+            .execute_batch(
+                "INSERT INTO statusHistory (entityType, entityId, orgId, status, timestamp) VALUES
+                   ('site', 42, 'org-1', 'online', 100),
+                   ('health_check', 5, 'org-1', 'healthy', 105),
+                   ('site', 42, 'org-1', 'offline', 110),
+                   ('site', 42, 'org-1', 'online', 120),
+                   ('health_check', 5, 'org-1', 'healthy', 125),
+                   ('resource', 42, 'org-1', 'offline', 130),
+                   ('site', 42, 'org-1', 'online', 140),
+                   ('resource', 7, 'org-1', 'healthy', 150);",
+            )
+            .unwrap();
+        let latest = PangolinDb::File(path).latest_status().await.unwrap();
+        let summary: Vec<_> = latest.iter().map(|s| (s.entity_type.as_str(), s.timestamp, s.since)).collect();
+        assert_eq!(
+            summary,
+            [("health_check", 125, Some(105)), ("site", 140, Some(120)), ("resource", 150, Some(150))],
+            "neither an earlier run nor another entity's rows count"
+        );
     }
 
     #[tokio::test]

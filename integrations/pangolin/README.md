@@ -21,10 +21,13 @@ Pangolin itself. One of oversight's integrations, see
 
 ## Checks
 
+- `source.<id>` of every Pangolin source: `warn` while any of its reads of the database fails, with
+  the error in `detail`, and `ok` again once they all work. A database that doesn't exist yet counts
+  as a failure after 5 minutes, since Pangolin may start after the agent.
 - `site.<id>`, `resource.<id>`, `health_check.<id>` (kinds `site`, `resource`, `health_check`),
   from a `pangolinStatus` source, with the entity's name in `detail`: `ok` online or healthy, `warn`
-  degraded, `crit` offline or unhealthy, `unknown` otherwise. Seeded from Pangolin at start; one
-  deleted in Pangolin stays until the agent restarts. A health check that is turned off gets none.
+  degraded, `crit` offline or unhealthy, `unknown` otherwise. Seeded from Pangolin at start, with
+  `since` the time it got that status; one deleted in Pangolin stays until the agent restarts. A health check that is turned off gets none.
 - `pangolin_logging.<org>` (kind `pangolin_logging`), from a `pangolinLogs` source: `warn` while
   the organization keeps any of the four audit logs read for 0 days, naming them; `ok` otherwise.
   Dropped when the organization is deleted.
@@ -55,8 +58,9 @@ Every Pangolin source reaches the database the same way. **The agent doesn't ope
 (`dbSocket`): it also holds password hashes and sessions, and writing to it decides who may log in.
 `oversight helper pangolin-db`, a separate process without network access, answers fixed questions
 over a Unix socket only the agent may use: names for given IDs, the clients online now, the rows of
-one of the four audit-log tables or `statusHistory` after a given row ID (at most 500), the latest
-status of each site, resource and health check, each organization's log retention, and the
+one of the four audit-log tables or `statusHistory` after a given row ID (at most 500) and the
+newest ID given out, the latest status of each site, resource and health check and since when it
+has had it, each organization's log retention, and the
 sessions issued since a given time (at most 500, without their ID or expiry, see
 [Sign-ins](#sign-ins)). Table names come from a fixed list, never from the request. The database
 is in WAL mode, but SQLite can read it without write access as long as Pangolin has it open, since
@@ -64,7 +68,9 @@ the `-shm` and `-wal` files then exist. While Pangolin is stopped, reads fail an
 `dbPath`, where the agent opens the file itself, remains for setups without the helper.
 
 Row IDs are SQLite auto-increment keys assigned in commit order (SQLite has one writer), so a row
-never appears behind a position already read.
+never appears behind a position already read. The newest ID comes from `sqlite_sequence`, which
+remembers it after Pangolin's retention deleted the row, so it only goes back when the database was
+replaced.
 
 ## Audit logs
 
@@ -76,7 +82,8 @@ The `pangolinLogs` source reads Pangolin's four audit-log tables, `accessAuditLo
   caught up. Each batch's events and the table's new position commit together.
 - **Positions.** The last row ID read from each table is the checkpoint. The first run starts every
   table at its newest row: history isn't imported. A table whose IDs went backwards (Pangolin's
-  database replaced) restarts at its newest row, with a warning.
+  database replaced) restarts at its newest row, with a warning. One that retention emptied goes on
+  from its position.
 - **Fingerprints** are `<host>/<source id>/<org>/<log type>/<row id>`, the same the removed
   webhook source used, so rows it stored aren't stored again.
 - **Cap denied requests.** At most `maxDeniedPerHour` (default 1000) are stored as events per hour
@@ -86,6 +93,10 @@ The `pangolinLogs` source reads Pangolin's four audit-log tables, `accessAuditLo
   allowed requests and those over the cap.
 - **Names** of users, clients and resources come from the same database; without them events carry
   IDs only.
+- **Session IDs.** `metadata.resourceSessionId`, on access through an access token, is the SHA-256 of
+  a login session's token (read from the upstream source at `1.28.3`) and is redacted, as are
+  `userSessionId` and `requestSessionId`. `connectionAuditLog.sessionId` is kept: Newt makes it up
+  to name one connection through its tunnel, and Pangolin only stores it.
 
 How rows map to events (implemented in `src/audit.rs`):
 
@@ -170,7 +181,8 @@ Source behavior:
 - **Fingerprint** `<host>/<source id>/status/<row id>`.
 - **Checks**, one per entity seen (see [Checks and manifest](../../docs/design.md#checks-and-
   manifest)), seeded at start from each entity's latest row, so unlike the other checks they don't
-  restart at `unknown`. A health check that is turned off gets none, and loses the one it had; its
+  restart at `unknown`. Their `since` is the time of the first of its latest rows that all repeat
+  that status, so neither a repeat nor a restart moves it. A health check that is turned off gets none, and loses the one it had; its
   rows still make events.
 
 | `entityType`   | `status`    | category   | action                   | outcome | severity |

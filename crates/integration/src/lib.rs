@@ -19,6 +19,7 @@ use oversight_core::api::{Check, CheckSpec, CheckStatus};
 use oversight_core::config::SourceEntry;
 use oversight_store::Store;
 use serde::de::DeserializeOwned;
+use tokio::sync::watch;
 use tokio_util::sync::CancellationToken;
 
 pub mod http;
@@ -86,11 +87,48 @@ pub struct SourceContext {
     pub shutdown: CancellationToken,
     /// Checks a source reports on what it watches, e.g. a Pangolin site's status
     pub checks: LiveChecks,
+    /// How the source itself is doing, shown by its `source.<id>` check
+    pub health: SourceHealth,
 }
 
 impl SourceContext {
     pub fn new(host: impl Into<String>, store: Store, shutdown: CancellationToken) -> Self {
-        Self { host: host.into(), store, shutdown, checks: LiveChecks::default() }
+        Self { host: host.into(), store, shutdown, checks: LiveChecks::default(), health: SourceHealth::default() }
+    }
+}
+
+/// Where a source that keeps running reports that it can't do its job for now, e.g. because what it
+/// reads is unavailable. Its check is `warn` until it reports that it works again. A source that
+/// can't go on returns an error from [`Source::run`] instead.
+#[derive(Clone, Default)]
+pub struct SourceHealth(Arc<watch::Sender<Option<String>>>);
+
+impl SourceHealth {
+    /// Something keeps the source from working; `problem` becomes the check's detail
+    pub fn failing(&self, problem: impl Into<String>) {
+        self.set(Some(problem.into()));
+    }
+
+    pub fn ok(&self) {
+        self.set(None);
+    }
+
+    fn set(&self, problem: Option<String>) {
+        self.0.send_if_modified(|old| {
+            let changed = *old != problem;
+            *old = problem;
+            changed
+        });
+    }
+
+    /// The current problem, if any
+    pub fn problem(&self) -> Option<String> {
+        self.0.borrow().clone()
+    }
+
+    /// Follow the problem as it changes
+    pub fn subscribe(&self) -> watch::Receiver<Option<String>> {
+        self.0.subscribe()
     }
 }
 

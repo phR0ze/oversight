@@ -2,6 +2,7 @@
 //! `docs/design.md`.
 //!
 //! - Fields named like a credential (password, token, cookie, authorization, ...) lose their value.
+//! - So do fields named as the ID of a login session, which may be its token or the token's hash.
 //! - Of request headers, only a list of harmless ones keep theirs.
 //! - Query strings keep their parameter names but lose the values, on their own and inside URLs;
 //!   URLs also lose user names, passwords and fragments.
@@ -73,8 +74,10 @@ fn is_credential(name: &str) -> bool {
         "secrets",
         "token",
     ];
+    // The ID of a login session, whose prefix tells it from other kinds, e.g. a tunnel's
+    const SESSION_IDS: [&str; 3] = ["requestsessionid", "resourcesessionid", "usersessionid"];
     matches!(name, "auth" | "otp" | "pin" | "pwd" | "sig" | "signature" | "tokens")
-        || ENDINGS.iter().any(|e| name.ends_with(e))
+        || ENDINGS.iter().chain(&SESSION_IDS).any(|e| name.ends_with(e))
 }
 
 /// Remove a value; null and booleans ("has a password") say nothing secret
@@ -264,6 +267,20 @@ mod tests {
         assert_eq!(redacted(json!({ "headers": "Cookie: a=b" }))["headers"], REDACTED);
         assert_eq!(redacted(json!({ "headers": [["cookie", "a=b"]] }))["headers"], REDACTED);
         assert_eq!(redacted(json!({ "headers": null }))["headers"], Value::Null);
+    }
+
+    #[test]
+    fn removes_login_session_ids() {
+        assert_eq!(
+            redacted(json!({
+                "resourceSessionId": "abc", "user_session_id": "abc", "requestSessionId": null, "sessionId": "s-1",
+                "metadata": r#"{"accessTokenId":"t1","resourceSessionId":"abc"}"#
+            })),
+            json!({
+                "resourceSessionId": REDACTED, "user_session_id": REDACTED, "requestSessionId": null, "sessionId": "s-1",
+                "metadata": format!(r#"{{"accessTokenId":"t1","resourceSessionId":"{REDACTED}"}}"#)
+            })
+        );
     }
 
     #[test]

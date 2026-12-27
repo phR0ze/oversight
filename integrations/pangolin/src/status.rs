@@ -4,12 +4,14 @@
 //! three quick attempts and are skipped during a rule's cooldown.
 //!
 //! - **Position.** The last row ID handled is the checkpoint, committed with the events. The first
-//!   run starts at the newest row; a table whose IDs went backwards restarts there too.
+//!   run starts at the newest row; a table whose IDs went backwards (Pangolin's database replaced)
+//!   restarts there too.
 //! - **Changes only.** Pangolin also writes rows that repeat an entity's status, e.g. each time a
 //!   Newt reconnects. A row makes an event only if its status differs from the entity's last one,
 //!   known from the rows read and, at start, from each entity's latest row up to the checkpoint.
 //! - **Checks.** One per site, resource and health check, seeded from each one's latest status
-//!   whenever the source starts, then kept up to date from the rows read. Health checks that are
+//!   whenever the source starts, with the time it got that status rather than of the latest row that
+//!   repeats it, then kept up to date from the rows read. Health checks that are
 //!   turned off get none: their status stays `unknown` and says nothing about the service.
 
 use std::collections::HashMap;
@@ -27,6 +29,7 @@ use serde_json::{Map, Value};
 
 use super::audit::{int, str_};
 use super::db::{DbError, Ids, MAX_ROWS, Names, PangolinDb, Status, Table};
+use super::reads::Reads;
 use oversight_integration::{BoxFuture, LiveChecks, Source, SourceContext};
 
 pub struct PangolinStatus {
@@ -69,7 +72,7 @@ impl Source for PangolinStatus {
             };
             let mut seeded = false;
             let mut last_status = LastStatus::new();
-            let mut failing: Option<String> = None;
+            let mut reads = Reads::new(&id, ctx.health.clone());
             let mut interval = tokio::time::interval(Duration::from_secs(self.config.interval_secs.into()));
             interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
 
@@ -99,27 +102,12 @@ impl Source for PangolinStatus {
                         }
                     }
                 };
-                match read.await {
-                    Ok(()) => {
-                        if failing.take().is_some() {
-                            tracing::info!(source = %id, "reading Pangolin's status history works again");
-                        }
-                    }
+                let result = match read.await {
+                    Ok(()) => Ok(()),
+                    Err(PollError::Db(e)) => Err(e),
                     Err(PollError::Store(e)) => return Err(e),
-                    Err(PollError::Db(DbError::Missing)) => {
-                        if failing.as_deref() != Some("missing") {
-                            tracing::info!(source = %id, "Pangolin's database doesn't exist yet");
-                            failing = Some("missing".into());
-                        }
-                    }
-                    Err(PollError::Db(DbError::Failed(e))) => {
-                        // Pangolin stopped, or an upgrade changed its schema: keep trying, loudly once
-                        if failing.as_ref() != Some(&e) {
-                            tracing::warn!(source = %id, "reading Pangolin's status history failed: {e}");
-                            failing = Some(e);
-                        }
-                    }
-                }
+                };
+                reads.note("Pangolin's status history", result);
             }
         })
     }
@@ -283,7 +271,7 @@ fn seed(checks: &LiveChecks, latest: &[Status]) {
             checks.remove(&format!("{}.{}", s.entity_type, s.entity_id));
             continue;
         }
-        let since = DateTime::from_timestamp(s.timestamp, 0).unwrap_or_else(Utc::now);
+        let since = DateTime::from_timestamp(s.since.unwrap_or(s.timestamp), 0).unwrap_or_else(Utc::now);
         set_check(checks, &s.entity_type, s.entity_id, &s.status, s.name.as_deref(), since);
     }
 }
@@ -413,6 +401,31 @@ mod tests {
         eventually(|| async { check(&checks, "site.42") == Some((CheckStatus::Crit, offline_since)) }).await;
         shutdown.cancel();
         task.await.unwrap().unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_restart_keeps_since_despite_repeated_rows() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join("db.sqlite");
+        let pangolin = testdb::create(&db);
+        change(&pangolin, "site", 42, "offline", 1_790_000_000);
+        change(&pangolin, "site", 42, "online", 1_790_000_100);
+        let store = Store::open(dir.path().join("events.db")).unwrap();
+        let config = PangolinStatusSource { id: "status".into(), db_path: Some(db), db_socket: None, interval_secs: 1 };
+        let online_since = DateTime::from_timestamp(1_790_000_100, 0).unwrap();
+        // Newt reconnects before each start, repeating the status, also while the agent is down
+        for reconnect in 1..=2 {
+            change(&pangolin, "site", 42, "online", 1_790_000_100 + reconnect * 1000);
+            let shutdown = CancellationToken::new();
+            let ctx = SourceContext::new("vps-a", store.clone(), shutdown.clone());
+            let checks = ctx.checks.clone();
+            let task = tokio::spawn(Arc::new(PangolinStatus::new(config.clone())).run(ctx));
+            let handled = Some(format!(r#"{{"last":{}}}"#, reconnect + 2));
+            eventually(|| async { store.checkpoint("status").await.unwrap() == handled }).await;
+            assert_eq!(check(&checks, "site.42"), Some((CheckStatus::Ok, online_since)));
+            shutdown.cancel();
+            task.await.unwrap().unwrap();
+        }
     }
 
     #[tokio::test]

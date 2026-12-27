@@ -73,8 +73,15 @@ testers.runNixOSTest {
         out = machine.succeed(f"runuser -u alice -- oversight events --json {args}")
         return [json.loads(line) for line in out.splitlines()]
 
+    def sources():
+        checks = json.loads(machine.succeed("runuser -u alice -- oversight checks --json"))[0]["checks"]
+        return {c["id"]: (c["status"], c["detail"]) for c in checks if c["id"].startswith("source.")}
+
     machine.wait_for_unit("oversight.service")
-    machine.wait_until_succeeds("runuser -u alice -- oversight status")
+    with subtest("started means ready for clients"):
+        assert machine.succeed("systemctl show -P Type oversight.service").strip() == "notify"
+        machine.succeed("runuser -u alice -- oversight status")
+        machine.succeed("systemctl restart oversight.service && runuser -u alice -- oversight events")
 
     with subtest("waits for Pangolin's database"):
         machine.fail("test -e ${dbDir}")
@@ -83,6 +90,8 @@ testers.runNixOSTest {
         machine.succeed("systemctl is-active oversight.service oversight-pangolin-db.socket")
         assert machine.succeed("systemctl show -P NRestarts oversight.service").strip() == "0"
         assert events() == [], events()
+        # Not a failure yet
+        assert set(sources().values()) == {("ok", "running")}, sources()
 
     with subtest("logs, status, online clients and sign-ins come through the helper"):
         machine.succeed("systemctl start fake-pangolin.service")
@@ -197,6 +206,20 @@ testers.runNixOSTest {
           "'[.[0].checks[] | select(.id == \"source.pangolin\" or .id == \"source.status\" or .id == \"source.clients\" "
           "or .id == \"source.sessions\" or .id == \"store.size\" or .id == \"disk.data\") | .status] | length == 6 and (map(. == \"ok\") | all)' >&2")
 
+    with subtest("failing reads show in the checks and as warnings in the journal"):
+        machine.succeed("systemctl stop oversight-pangolin-db.socket oversight-pangolin-db.service")
+        for id in ["pangolin", "status", "clients", "sessions"]:
+            machine.wait_until_succeeds("runuser -u alice -- oversight checks --json | jq -e "
+              f"'.[0].checks[] | select(.id == \"source.{id}\") | .status == \"warn\" and (.detail | contains(\"failed\"))' >&2")
+            machine.succeed(f"journalctl -u oversight -p warning -o cat | grep 'reading .* failed.*source={id}' >&2")
+        machine.succeed("systemctl start oversight-pangolin-db.socket")
+        for id in ["pangolin", "status", "clients", "sessions"]:
+            machine.wait_until_succeeds("runuser -u alice -- oversight checks --json | jq -e "
+              f"'.[0].checks[] | select(.id == \"source.{id}\") | .status == \"ok\"' >&2")
+        journal = machine.succeed("journalctl -u oversight -u oversight-pangolin-db -a -o cat")
+        assert " INFO " in journal and "\x1b" not in journal and "<6>" not in journal, journal
+        machine.fail("journalctl -u oversight -p warning -o cat | grep ' INFO '")
+
     with subtest("Pangolin restarts"):
         machine.succeed("systemctl stop fake-pangolin.service; rm /run/client-online")
         machine.sleep(3)
@@ -209,8 +232,7 @@ testers.runNixOSTest {
         # Versions that ran as root predate identity keys
         machine.succeed("rm /var/lib/oversight/identity.key")
         machine.succeed("chown -R root:root /var/lib/oversight; chmod 755 /var/lib/oversight; chmod 644 /var/lib/oversight/*")
-        machine.succeed("systemctl start oversight.service")
-        machine.wait_until_succeeds("runuser -u alice -- oversight status")
+        machine.succeed("systemctl start oversight.service && runuser -u alice -- oversight status")
         assert len(events()) == before
         run_sql("${secretRow}")
         machine.wait_until_succeeds(f"runuser -u alice -- oversight events --json | jq -s -e 'length == {before + 1}'")

@@ -17,7 +17,8 @@ use oversight_store::WriteBatch;
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 
-use super::db::{DbError, PangolinDb};
+use super::db::PangolinDb;
+use super::reads::Reads;
 use oversight_integration::{BoxFuture, Source, SourceContext};
 
 pub struct PangolinClients {
@@ -57,7 +58,7 @@ impl Source for PangolinClients {
                 Some(text) => serde_json::from_str(&text).ok(),
                 None => None,
             };
-            let mut missing_logged = false;
+            let mut reads = Reads::new(&id, ctx.health.clone());
             let mut interval = tokio::time::interval(Duration::from_secs(self.config.interval_secs.into()));
             interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
 
@@ -67,22 +68,9 @@ impl Source for PangolinClients {
                     _ = interval.tick() => {}
                 }
 
-                let now = match db.online().await {
-                    Ok(now) => now,
-                    Err(DbError::Missing) => {
-                        if !missing_logged {
-                            tracing::info!(source = %id, "Pangolin's database doesn't exist yet");
-                            missing_logged = true;
-                        }
-                        continue;
-                    }
-                    Err(e) => {
-                        // Pangolin stopped, or an upgrade changed its schema: keep trying, loudly
-                        tracing::warn!(source = %id, "reading Pangolin clients failed: {e}");
-                        continue;
-                    }
+                let Some(now) = reads.note("Pangolin's clients", db.online().await) else {
+                    continue;
                 };
-                missing_logged = false;
                 if known.as_ref() == Some(&now) {
                     continue;
                 }

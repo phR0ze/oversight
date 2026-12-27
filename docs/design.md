@@ -250,7 +250,9 @@ host's view from it, so a new kind of host needs no client changes.
 Until check sources exist (after v1), the checks describe the agent's own sources. Their state is
 kept in memory, so after a restart every source starts at `unknown` again.
 - `source.<id>` (kind `source`): `unknown` until the source has run for two seconds, then `ok`;
-  `crit` while it is failing and being restarted, with the error in `detail`.
+  `crit` while it is failing and being restarted, with the error in `detail`. A source that keeps
+  running but can't do its job, e.g. because the database it reads is unavailable, reports that
+  itself (`SourceContext::health`): `warn` with the error in `detail`, until it works again.
 - Each integration's own, from its sources, described in its `README.md` (e.g.
   [Pangolin's](../integrations/pangolin/README.md#checks)).
 - `store.size` (kind `store`): `warn` for 24 hours after a `store.trimmed` event (see
@@ -510,10 +512,21 @@ unknown key are refused.
   directory, read-only. Future sources that need privileges follow the same pattern.
 - `nix/test.nix` checks this in a VM, from inside each service's own view of the system.
 
+### Service and journal
+- **Started means ready.** The service is `Type=notify`: the agent reports `READY=1` once its API
+  socket is bound, so a client run right after `systemctl start` connects.
+- **Priorities.** When stderr is the journal (`JOURNAL_STREAM` names it), each log line of the agent
+  and its helpers starts with its syslog priority as `<N>`, without colors or a timestamp, so
+  `journalctl -p warning` shows warnings and errors only. Elsewhere the output is meant for a
+  terminal.
+
 ### Redaction
 Received data is redacted before anything is stored, indexed or logged:
 - Fields named like a credential (password, token, secret, cookie, authorization, API key, ...) lose
   their value.
+- So do login session IDs (`resourceSessionId`, `userSessionId`, `requestSessionId`), which may be
+  the session's token or its hash. A plain `sessionId` is kept: it names other things too, e.g. a
+  connection through a tunnel.
 - Of request headers only a list of harmless ones keep theirs.
 - Query strings keep parameter names but lose values, also inside URLs, which lose user names,
   passwords and fragments as well.

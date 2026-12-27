@@ -14,6 +14,7 @@ use oversight_core::event::{Event, Outcome, Severity};
 use oversight_registry::Config;
 use tokio_util::sync::CancellationToken;
 
+mod logging;
 mod output;
 mod time;
 
@@ -251,7 +252,7 @@ async fn main() -> ExitCode {
     match run(Cli::parse()).await {
         Ok(code) => code,
         Err(e) => {
-            eprintln!("error: {}", output::printable_lines(&format!("{e:#}")));
+            logging::print_error(&format!("error: {}", output::printable_lines(&format!("{e:#}"))));
             ExitCode::FAILURE
         }
     }
@@ -260,7 +261,7 @@ async fn main() -> ExitCode {
 async fn run(cli: Cli) -> anyhow::Result<ExitCode> {
     match cli.command {
         Command::Agent { config } => {
-            init_logging();
+            logging::init();
             let text = std::fs::read_to_string(&config).with_context(|| format!("reading {}", config.display()))?;
             let config = Config::from_json(&text)?;
             let shutdown = CancellationToken::new();
@@ -271,7 +272,7 @@ async fn run(cli: Cli) -> anyhow::Result<ExitCode> {
             println!("Usage: oversight helper <NAME> [ARGS]...\n\n{}", helpers_help());
         }
         Command::Helper { name, args } => {
-            init_logging();
+            logging::init();
             let names: Vec<_> = oversight_registry::helpers().map(|h| h.name).collect();
             let helper = oversight_registry::helper(&name)
                 .with_context(|| format!("no helper {name:?}, expected one of: {}", names.join(", ")))?;
@@ -453,16 +454,6 @@ fn print_json_lines(events: &[Event]) -> anyhow::Result<()> {
         println!("{}", output::json_line(e)?);
     }
     Ok(())
-}
-
-/// Log to stderr (the journal under systemd); `RUST_LOG` overrides the default `info`
-fn init_logging() {
-    use tracing_subscriber::EnvFilter;
-    let filter = EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("info"));
-    // The journal adds its own timestamps
-    let under_systemd = std::env::var_os("INVOCATION_ID").is_some();
-    let builder = tracing_subscriber::fmt().with_env_filter(filter).with_writer(std::io::stderr);
-    if under_systemd { builder.without_time().init() } else { builder.init() }
 }
 
 /// Cancel `shutdown` on SIGINT or SIGTERM

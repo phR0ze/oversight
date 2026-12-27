@@ -2,7 +2,8 @@
 //! checks describe the agent's own sources:
 //!
 //! - `source.<id>` (kind `source`): `unknown` until the source has run for a moment, then `ok`;
-//!   `crit` while it is failing and being restarted.
+//!   `warn` while it runs but reports a problem, e.g. what it reads being unavailable; `crit` while
+//!   it is failing and being restarted.
 //! - `store.size` (kind `store`): `warn` for 24 hours after data was deleted early because the
 //!   database reached its size limit (a `store.trimmed` event), `ok` otherwise.
 //! - `disk.data` (kind `disk`): free space where the database lives.

@@ -17,6 +17,7 @@ pub mod clients;
 pub mod config;
 pub mod db;
 pub mod logs;
+mod reads;
 pub mod sessions;
 pub mod status;
 
